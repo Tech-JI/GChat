@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { BbsCrypto } from '../src/crypto.ts';
+import { Personas } from '../src/personas.ts';
+import { b64, context, DAY } from '../src/protocol.ts';
+import { WalletHandoffs } from '../src/wallet-handoff.ts';
+import { signApproval } from '../src/browser-approval.ts';
+import type { BrowserRecord } from '../src/browser-vault.ts';
+
+test('browser approval binds origin, client, interaction, persona and expiry; one-use and cancellation', async () => {
+  let now = Date.now();
+  const crypto = await BbsCrypto.create(), issuer = crypto.issuer();
+  const audience = 'http://127.0.0.1:3000';
+  const personas = new Personas(crypto, issuer.publicKey, audience, () => now);
+  const keys = generateKeyPairSync('ed25519');
+  const publicKey = b64(keys.publicKey.export({ format: 'der', type: 'spki' }));
+  const registration = personas.registration(publicKey, now + DAY);
+  const receipt = personas.register({ nonce: registration.nonce, signature: b64(sign(null, context(registration), keys.privateKey)), presentation: crypto.present(issuer.publicKey, issuer.issue(now), registration) });
+  const item: BrowserRecord = { kind: 'persona', record: { audience, publicKey, privateKey: keys.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(), expiresAt: receipt.expiresAt }, receipt };
+  const handoffs = new WalletHandoffs(personas, () => now);
+  const token = handoffs.create('interaction', 'gotosocial');
+  const ctx = { ...handoffs.context(token), version: 1 as const };
+  const c = handoffs.challenge(token, receipt.id);
+  for (const change of [{ audience: 'https://evil.example' }, { binding: 'other' }, { personaExpiresAt: receipt.expiresAt + 1 }, { personaId: 'A'.repeat(43) }, { action: 'register' }, { expiresAt: now }]) {
+    await assert.rejects(signApproval({ ...c, ...change }, ctx, token, item, now));
+  }
+  await assert.rejects(signApproval(c, { ...ctx, client: 'other' }, token, item, now));
+  await assert.rejects(signApproval(c, ctx, token, { ...item, receipt: undefined }, now));
+  const signature = await signApproval(c, ctx, token, item, now);
+  assert.throws(() => handoffs.challenge(token, receipt.id));
+  assert.throws(() => handoffs.finish(token, 'other', 'gotosocial', signature));
+  assert.throws(() => handoffs.finish(token, 'interaction', 'other', signature));
+  assert.deepEqual(handoffs.finish(token, 'interaction', 'gotosocial', signature), receipt);
+  assert.throws(() => handoffs.finish(token, 'interaction', 'gotosocial', signature));
+  const previous = handoffs.create('interaction', 'gotosocial');
+  const previousChallenge = handoffs.challenge(previous, receipt.id);
+  const unrelated = handoffs.create('other-interaction', 'gotosocial');
+  const replacement = handoffs.create('interaction', 'gotosocial');
+  assert.throws(() => handoffs.context(previous));
+  assert.throws(() => personas.login(previousChallenge.nonce, b64(sign(null, context(previousChallenge), keys.privateKey)), previousChallenge.binding));
+  assert.equal(handoffs.context(unrelated).interaction, 'other-interaction');
+  assert.equal(handoffs.context(replacement).interaction, 'interaction');
+  const cancelled = handoffs.create('interaction', 'gotosocial');
+  handoffs.cancel(cancelled, 'interaction');
+  assert.throws(() => handoffs.context(cancelled));
+  const expired = handoffs.create('interaction', 'gotosocial');
+  const restarted = new WalletHandoffs(personas, () => now);
+  assert.throws(() => restarted.context(expired));
+  now += 120_000;
+  assert.throws(() => handoffs.context(expired));
+  await assert.rejects(signApproval(c, ctx, token, item, now));
+});
