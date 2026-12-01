@@ -14,6 +14,8 @@ import { BbsCrypto } from '../src/crypto.ts';
 import { b64, context, randomId, type Challenge } from '../src/protocol.ts';
 import { installGoToSocial, distribution, version, archiveSha256 } from './gotosocial-release.ts';
 import { browserCoverage } from './gotosocial-browser.ts';
+import { tlsFixture } from './elk-tls.ts';
+import { elkCoverage } from './elk-browser.ts';
 
 async function freePort() {
   const s = createServer();
@@ -30,14 +32,17 @@ async function post(url: string, body: unknown, token?: string) {
   return result as any;
 }
 
-test('GoToSocial: two anonymous personas provision, reauthenticate, and post', { timeout: 240000 }, async t => {
+test('GoToSocial: two anonymous personas provision, reauthenticate, and post', { timeout: 420000 }, async t => {
   const binary = await installGoToSocial();
   const runDir = await mkdtemp(resolve('.local/gts-integration-'));
   const issuerOrigin = `http://127.0.0.1:${await freePort()}`;
   const idpOrigin = `http://127.0.0.1:${await freePort()}`;
   const gtsOrigin = `http://127.0.0.1:${await freePort()}`;
-  const walletOrigin = `http://127.0.0.1:${await freePort()}`;
   const graphical = process.env.GTS_BROWSER === '1';
+  const elkEnabled = process.env.GTS_ELK === '1';
+  const gtsTlsPort = elkEnabled ? await freePort() : undefined;
+  const gtsPublicOrigin = gtsTlsPort ? `https://127.0.0.1:${gtsTlsPort}` : gtsOrigin;
+  const walletOrigin = `http://127.0.0.1:${await freePort()}`;
   const callback = 'http://127.0.0.1:1/client/callback';
   const processes: { child: ChildProcess; name: string; logs: string }[] = [];
   async function stopAll() {
@@ -76,7 +81,7 @@ test('GoToSocial: two anonymous personas provision, reauthenticate, and post', {
   const idpKeysPath = resolve(runDir, 'idp-keys.json');
   const issuerEnv = { ISSUER_ADMIN_TOKEN: admin, ISSUER_PORT: new URL(issuerOrigin).port, ISSUER_KEY_FILE: issuerKeyPath };
   const idpEnv = { AUTH_DB: expirationPath, IDP_KEYS_FILE: idpKeysPath,
-    IDP_ORIGIN: idpOrigin, WALLET_ORIGIN: walletOrigin, GTS_CLIENT_SECRET: secret, GTS_REDIRECT_URI: `${gtsOrigin}/auth/callback` };
+    IDP_ORIGIN: idpOrigin, WALLET_ORIGIN: walletOrigin, GTS_CLIENT_SECRET: secret, GTS_REDIRECT_URI: `${gtsPublicOrigin}/auth/callback` };
   await start('issuer', process.execPath, ['--import', 'tsx', 'src/issuer-server.ts'],
     issuerEnv, `${issuerOrigin}/public-key`);
   const { publicKey: issuerKey } = await (await fetch(`${issuerOrigin}/public-key`)).json() as any;
@@ -84,7 +89,7 @@ test('GoToSocial: two anonymous personas provision, reauthenticate, and post', {
     ...idpEnv, ISSUER_PUBLIC_KEY: issuerKey,
   }, `${idpOrigin}/.well-known/openid-configuration`);
   const config = {
-    host: new URL(gtsOrigin).host, protocol: 'http', 'bind-address': '127.0.0.1', port: Number(new URL(gtsOrigin).port),
+    host: new URL(gtsPublicOrigin).host, protocol: elkEnabled ? 'https' : 'http', 'bind-address': '127.0.0.1', port: Number(new URL(gtsOrigin).port),
     'db-type': 'sqlite', 'db-address': resolve(runDir, 'sqlite.db'),
     'storage-local-base-path': resolve(runDir, 'storage'),
     'web-template-base-dir': resolve(distribution, 'web/template'),
@@ -100,6 +105,10 @@ test('GoToSocial: two anonymous personas provision, reauthenticate, and post', {
   await writeFile(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
   await mkdir(resolve(runDir, 'storage'));
   await start('gotosocial', binary, ['--config-path', configPath, 'server', 'start'], {}, `${gtsOrigin}/api/v1/instance`);
+  if (elkEnabled) {
+    const closePublicGts = await tlsFixture(gtsTlsPort!, Number(new URL(gtsOrigin).port), new URL(gtsPublicOrigin).host);
+    t.after(closePublicGts);
+  }
   const { token } = await post(`${issuerOrigin}/approve`, {}, admin);
   const { credential } = await post(`${issuerOrigin}/issue`, { token });
   const crypto = await BbsCrypto.create();
@@ -114,14 +123,14 @@ test('GoToSocial: two anonymous personas provision, reauthenticate, and post', {
       signature: b64(sign(null, context(c), keys.privateKey)), presentation });
     return { ...record, keys };
   }
-  const personas = [await persona(graphical ? 120000 : 35000), await persona()];
+  const personas = [await persona(elkEnabled ? 240000 : graphical ? 120000 : 35000), await persona()];
   let app = await post(`${gtsOrigin}/api/v1/apps`, { client_name: 'Persona integration client',
     redirect_uris: callback, scopes: 'read write' });
 
   async function login(p: any, username: string, expectProvision: boolean, scope = 'read write') {
     const jar = new CookieJar();
     async function request(url: string, init: RequestInit = {}) {
-      assert.ok([idpOrigin, gtsOrigin].includes(new URL(url).origin), 'Unexpected browser destination');
+      assert.ok([issuerOrigin, idpOrigin, gtsOrigin, gtsPublicOrigin].includes(new URL(url).origin), 'Unexpected browser destination');
       const headers = new Headers(init.headers);
       headers.set('Cookie', await jar.getCookieString(url));
       const r = await fetch(url, { ...init, headers, redirect: 'manual' });
@@ -218,10 +227,26 @@ test('GoToSocial: two anonymous personas provision, reauthenticate, and post', {
     assert.equal((await api('/api/v1/accounts/verify_credentials', tokens.access_token)).id, accounts[i].id);
   }
 
-  if (graphical) {
+  if (graphical || elkEnabled) {
     await start('wallet', process.execPath, ['--import', 'tsx', 'src/wallet-server.ts'],
       { IDP_ORIGIN: idpOrigin, WALLET_ORIGIN: walletOrigin }, walletOrigin);
-    await browserCoverage({ idpOrigin, gtsOrigin, walletOrigin, app, callback, personas, accounts,
+  }
+  if (graphical) {
+    await browserCoverage({ idpOrigin, gtsOrigin: gtsPublicOrigin, walletOrigin, app, callback, personas, accounts,
+      restartIdp: () => restart('idp', process.execPath, ['--import', 'tsx', 'src/idp-server.ts'],
+        { ...idpEnv, ISSUER_PUBLIC_KEY: issuerKey }, `${idpOrigin}/.well-known/openid-configuration`) });
+  }
+
+  let elkSession: Awaited<ReturnType<typeof elkCoverage>> | undefined;
+  if (elkEnabled) {
+    const elkHttpPort = await freePort();
+    const elkTlsPort = await freePort();
+    const elkOrigin = `https://127.0.0.1:${elkTlsPort}`;
+    await start('elk', process.execPath, [resolve('.local/elk-0.15.0/.output/server/index.mjs')],
+      { PORT: String(elkHttpPort), HOST: '127.0.0.1', NUXT_TELEMETRY_DISABLED: '1' }, `http://127.0.0.1:${elkHttpPort}`);
+    const closeElkTls = await tlsFixture(elkTlsPort, elkHttpPort);
+    t.after(closeElkTls);
+    elkSession = await elkCoverage({ elkOrigin, gtsOrigin: gtsPublicOrigin, walletOrigin, idpOrigin, personas, accounts,
       restartIdp: () => restart('idp', process.execPath, ['--import', 'tsx', 'src/idp-server.ts'],
         { ...idpEnv, ISSUER_PUBLIC_KEY: issuerKey }, `${idpOrigin}/.well-known/openid-configuration`) });
   }
@@ -270,8 +295,7 @@ test('GoToSocial: two anonymous personas provision, reauthenticate, and post', {
   app = await post(`${gtsOrigin}/api/v1/apps`, { client_name: 'Expiration worker fixture', redirect_uris: callback, scopes: scope });
   const operator = await login(personas[1], 'persona_1', false, scope);
   const runWorker = () => promisify(execFile)(process.execPath, ['--import', 'tsx', 'src/expiration-worker.ts', '--once'], {
-    env: diagnosticEnvironment({ AUTH_DB: expirationPath, GTS_ORIGIN: gtsOrigin,
-      GTS_ADMIN_TOKEN: operator.access_token, GTS_EXPIRATION_ACTION: 'suspend-and-delete' }),
+    env: diagnosticEnvironment({ AUTH_DB: expirationPath, GTS_ORIGIN: gtsPublicOrigin, GTS_ADMIN_TOKEN: operator.access_token, GTS_EXPIRATION_ACTION: 'suspend-and-delete' }),
   }).catch(() => { throw new Error('Expiration worker fixture failed'); });
   const streamUrl = new URL('/api/v1/streaming', gtsOrigin);
   streamUrl.protocol = 'ws:';
@@ -322,6 +346,7 @@ test('GoToSocial: two anonymous personas provision, reauthenticate, and post', {
     assert.ok([401, 403].includes(r.status), `Expired token request returned ${r.status}`);
   }
   assert.equal((await api('/api/v1/accounts/verify_credentials', accessTokens[1])).id, accounts[1].id);
+  if (elkSession) await elkSession.assertRejectedAfterEnforcement();
   await runWorker(); // Completed jobs do not need a repeated suspension.
   const removedIds = [statusIds[0], latePost.id];
   let localPostsRemoved = false;
@@ -342,10 +367,12 @@ test('GoToSocial: two anonymous personas provision, reauthenticate, and post', {
     for (const forbidden of [credential.secret, credential.signature, ...accessTokens, ...personas.map(p => p.id)])
       assert.ok(!record.logs.includes(forbidden), 'Sensitive value in non-GoToSocial diagnostics');
   }
+  if (elkSession) await elkSession.close();
   await writeFile(resolve(runDir, 'expiration-report.json'), JSON.stringify({
     result: 'passed', oldTokenRejected: true, unexpiredAccountUnaffected: true,
     localPostsRemoved, postAcceptedBeforeEnforcement: true, existingStreamClosedAfterEnforcement,
-    streamEventTypes: [...new Set(streamEvents)], graphical, remoteErasure: 'not established',
+    streamEventTypes: [...new Set(streamEvents)], graphical, elk: elkEnabled,
+    remoteErasure: 'not established',
     restartSafe: true, action: 'suspend (includes deletion)',
   }, null, 2));
   console.log('External expiration worker: existing OAuth token rejected; unexpired account unaffected');
