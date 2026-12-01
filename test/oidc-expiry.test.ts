@@ -33,7 +33,8 @@ for (const restart of [false, true]) {
       test(`OIDC expiry +${offset}ms, restart=${restart}, ${firstPath} first`, { timeout: 30000 }, async t => {
         const directory = mkdtempSync(join(tmpdir(), 'gchat-oidc-boundary-'));
         let child: ChildProcess | undefined;
-        t.after(async () => { await stop(child); rmSync(directory, { recursive: true, force: true }); });
+        let peer: ChildProcess | undefined;
+        t.after(async () => { await stop(peer); await stop(child); rmSync(directory, { recursive: true, force: true }); });
         const clock = join(directory, 'clock');
         const dbPath = join(directory, 'auth.db');
         const keysPath = join(directory, 'keys.json');
@@ -127,8 +128,8 @@ for (const restart of [false, true]) {
           }
           return { ...record, authorize } as { id: string; expiresAt: number; authorize: typeof authorize };
         }
-        async function token(fields: Record<string, string>) {
-          const response = await fetch(`${origin}/token`, { method: 'POST', headers: {
+        async function token(fields: Record<string, string>, endpoint = origin) {
+          const response = await fetch(`${endpoint}/token`, { method: 'POST', headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
             authorization: `Basic ${Buffer.from(`gotosocial:${secret}`).toString('base64')}`,
           }, body: new URLSearchParams(fields) });
@@ -227,7 +228,29 @@ for (const restart of [false, true]) {
         await start();
         for (const check of Object.values(checks)) await check();
         assert.equal((await exchange(code(await b.authorize()))).status, 200);
-        const raced = await Promise.all([exchange(race), exchange(race)]);
+        // A second OS process shares the issuer, database and keys, but listens on another port.
+        const listener = createServer();
+        await new Promise<void>(resolve => listener.listen(0, '127.0.0.1', resolve));
+        const peerPort = (listener.address() as { port: number }).port;
+        await new Promise<void>(resolve => listener.close(() => resolve()));
+        const peerOrigin = `http://127.0.0.1:${peerPort}`;
+        peer = spawn(process.execPath, ['--import', 'tsx', 'test/fixtures/clocked-idp.ts'], {
+          env: diagnosticEnvironment({ OIDC_TEST_CLOCK: clock, AUTH_DB: dbPath, IDP_KEYS_FILE: keysPath,
+            IDP_ORIGIN: origin, IDP_PORT: String(peerPort), ISSUER_PUBLIC_KEY: issuer.publicKey,
+            GTS_CLIENT_SECRET: secret, GTS_REDIRECT_URI: redirect }),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        captureDiagnostics(peer, line => { logs = (logs + line).slice(-12000); });
+        let ready = false;
+        for (let i = 0; i < 100; i++) {
+          assert.equal(peer.exitCode, null, logs);
+          try { ready = (await fetch(`${peerOrigin}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(500) })).ok; }
+          catch { /* Wait for the second listener. */ }
+          if (ready) break;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.ok(ready, 'Second IdP startup timed out');
+        const raced = await Promise.all([exchange(race), token({ grant_type: 'authorization_code', code: race, redirect_uri: redirect }, peerOrigin)]);
         assert.equal(raced.filter(result => result.status === 200).length, 1, JSON.stringify(raced));
         denied(raced.find(result => result.status !== 200)!, a.id);
         denied(await exchange(race), a.id);

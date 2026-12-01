@@ -276,6 +276,16 @@ callback access-token query behavior is a documented privacy limitation. See
 
 **Scope:** backend, security, testing, operations
 
+**Status:** Complete for the prototype's single-worker boundary. Process tests
+cover issuer/IdP crashes, lost committed registration responses, durable worker
+retry and suspension confirmation, SQLite lock timeouts, and cross-process HTTP
+code redemption with a synchronized adapter race. Revocation tests preserve
+another persona and client across cleanup and database reopening. Second-client
+coverage is adapter-level because production configures only GoToSocial. See
+[failure and concurrency boundaries](failure-concurrency-boundaries.md) for the
+coverage matrix, restart requirements, and limits; this does not establish
+active-active IdP or multi-worker deployment support.
+
 - Test issuer, IdP, and worker restarts during registration, login, code redemption, and expiry processing.
 - Test lost HTTP responses after successful persona registration.
 - Test SQLite contention and worker retry behavior.
