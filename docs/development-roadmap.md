@@ -253,14 +253,14 @@ automated cleanup/compaction remains P2-6.
 
 **Scope:** integration, testing, backend, privacy
 
-**Status:** Partial. The pinned real-server fixture now covers account timelines,
-posting during the expiry/enforcement gap, an existing WebSocket stream, eventual
-local status removal, and unaffected-persona isolation. The optional Chromium
-gate exercises the real GoToSocial/IdP/wallet chain at desktop and mobile widths,
-selection, approval, cancellation, UI timeout, restart invalidation, and failed
-wallet navigation. It exposed and fixed interaction referrer-policy and CSP
-redirect failures. Independent-server federation and a pinned Elk client fixture
-are still missing; generic OAuth/browser coverage is not Elk acceptance. See
+**Status:** Partial. The pinned real-server fixture covers two-persona account
+mapping, posting, repeat login, timelines, worker enforcement, local status
+removal and stream limits. The optional Chromium gate tests the GChat wallet
+chain. A separate Elk gate pins Elk v0.15.0 at commit
+`fe58a2b52281e80cc275e9016518b54dbf76c515` and tests Mastodon OAuth login,
+account mapping, timelines, posting, and token rejection after enforcement
+through local TLS. Independent-server federation remains untested. Elk's
+callback access-token query behavior is a documented privacy limitation. See
 [coverage and limits](gotosocial-integration.md).
 
 - Keep validating two independent personas from one credential.

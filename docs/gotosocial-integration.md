@@ -94,9 +94,9 @@ HTTP-signature keys and public posting history are still linked within an actor.
 
 - Remote federation against an independent server; only local posting/retrieval
   and distinct actor URLs were checked.
-- Elk compatibility and real mobile-device/browser coverage. The optional Chromium
-  gate covers the real GoToSocial redirect chain at desktop and mobile viewport
-  widths, not Elk or Safari/Firefox.
+- Remote federation against an independent server; only local posting/retrieval
+  and distinct actor URLs were checked.
+- Safari/Firefox and real mobile-device coverage; the browser gates use Chromium.
 - Notification delivery, real-world verification providers, backup restoration,
   recovery, rotation, or traffic-analysis resistance. Normal issuer/IdP restart
   and durable worker recovery are tested, not a production durability guarantee.
@@ -133,9 +133,11 @@ enforcement is eventual, not an exact-time guarantee during failures or backlog.
 Run `npm run test:gotosocial-browser` with Playwright Chromium installed, or set
 `CHROMIUM_PATH` to an existing Chromium executable. This uses fresh real issuer,
 IdP, wallet, and GoToSocial processes. It takes approximately two minutes because
-it waits for an absolute persona deadline. It is not an Elk fixture.
+it waits for an absolute persona deadline. The separate Elk acceptance is
+`npm run test:gotosocial-elk`; it builds the pinned Elk source before launching
+the same fresh service fixture.
 
-The 1280px and 375px flows import both encrypted persona backups, switch selection,
+The 1280px and 375px GChat flows import both encrypted persona backups, switch selection,
 require explicit approval, complete GoToSocial OAuth consent, exchange the code,
 and verify the selected account mapping. Additional fresh contexts cover denial,
 IdP restart invalidation, UI approval timeout, and blocked wallet navigation with
@@ -151,6 +153,42 @@ the cross-origin OIDC redirect. Interaction responses now use `strict-origin`
 and allow only self plus the configured GoToSocial origin for form navigation.
 Origin validation remains mandatory; neither `null` nor arbitrary origins are
 accepted. These headers also have HTTP regression assertions.
+
+## Elk Acceptance
+
+The separate `npm run test:gotosocial-elk` gate pins Elk v0.15.0 to commit
+`fe58a2b52281e80cc275e9016518b54dbf76c515` and verifies the codeload archive
+SHA-256 before build. It uses the committed lockfile with pnpm 9.11.0, no Docker,
+no mocked Elk OAuth/Mastodon implementation, and a local in-memory app registry.
+The fixture builds upstream Elk with its PWA, telemetry, prerendered remote routes,
+and arbitrary console output disabled. Playwright blocks all non-loopback browser
+requests. It opens local TLS proxies with an ephemeral test certificate because
+Elk's Mastodon OAuth implementation requires HTTPS. These settings do not alter
+the OAuth flow or API client code.
+
+For each of the two existing persona accounts, Chromium enters the local
+GoToSocial server, approves standard OAuth consent, selects that persona in the
+GChat wallet, completes Elk's callback, and verifies the account through
+`verify_credentials`. The test loads Elk's home timeline and separately exercises
+Mastodon `GET /api/v1/timelines/home`, `POST /api/v1/statuses`, and status retrieval
+using the OAuth token Elk received. It checks the fetched status author and
+content. For lifecycle enforcement, the same token receives a 401/403 from
+`verify_credentials`; the other persona's token still reads its home timeline.
+The browser contexts remain open across enforcement and Elk's home route is
+reloaded, but posting is API-level rather than a simulated editor interaction.
+Requests are recorded only as fixed API categories and status codes. No browser
+console, request URL, OAuth callback query, token, response body, or screenshot
+is retained.
+
+Elk v0.15.0 sends its OAuth access token in the query string on its own
+`/signin/callback` navigation and persists it for the browser session. The fixture
+keeps that URL out of diagnostics and records the behavior as a residual privacy
+risk; it does not claim the token query exposure is remediated. The test blocks
+third-party browser destinations and does not certify reverse-proxy logging in a
+deployment. Build prerequisites are Linux x64, Node 22+, pnpm registry access,
+OpenSSL, and Playwright Chromium. Dependencies and generated build output are
+cached under ignored `.local/elk-0.15.0` / `node_modules` paths; the archive and
+source checksum are verified on each invocation.
 
 ## Stream And Cleanup Observations
 
