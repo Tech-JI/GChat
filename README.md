@@ -15,6 +15,16 @@ Issuer keys, persona records, OIDC keys, provider state, and
 expiration jobs are durable under `.local/`. Short-lived challenges and pending
 manual issuance approvals intentionally reset on restart.
 
+## Contents
+
+- [Run](#run)
+- [Manual verification and wallet](#manual-verification-and-wallet)
+- [Browser approval wallet](#browser-approval-wallet)
+- [GoToSocial configuration](#gotosocial-configuration)
+- [Integration test](#repeat-the-gotosocial-integration-test)
+- [Boundaries and tests](#boundaries-and-tests)
+- [Security and operations documents](#security-and-operations-documents)
+
 ## Run
 
 Requires Node.js 22.13+ and npm (Node 24 recommended for the SQLite integration
@@ -279,6 +289,17 @@ Neither cryptographic unlinkability nor separate services hide IP addresses,
 browser cookies, timing, writing style, media metadata, or a shared device.
 The admission service must not add analytics, credential hashes, or a shared
 wallet identifier. This local demo does not offer traffic-analysis resistance.
+
+## Security and operations documents
+
+- [Wallet storage, encryption, migration, and backups](docs/wallet-storage.md)
+- [Browser wallet approval flow](docs/browser-wallet-approval.md)
+- [GoToSocial integration findings](docs/gotosocial-integration.md)
+- [Expiration worker](docs/expiration-worker.md)
+- [Backup, restore, and retention](docs/backup-restore-retention.md)
+- [Sensitive logging policy](docs/sensitive-logging.md)
+- [Production deployment contract](docs/production-deployment.md)
+- [Development roadmap](docs/development-roadmap.md)
 
 Production requires the gates in PLAN.md, including hardened cryptography,
 transactional persistence, origin/TLS deployment review, privacy-preserving
