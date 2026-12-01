@@ -1,0 +1,46 @@
+{
+  "name": "gchat-anonymous-admission",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "demo": "tsx src/demo.ts",
+    "test": "tsx --test test/*.test.ts",
+    "test:wallet-browser": "tsx --test integration/wallet-browser.test.ts",
+    "test:gotosocial": "tsx --test integration/gotosocial.test.ts",
+    "test:gotosocial-browser": "GTS_BROWSER=1 tsx --test integration/gotosocial.test.ts",
+    "check": "tsc --noEmit",
+    "server:restore": "tsx src/server-restore-cli.ts",
+    "worker": "tsx src/run-service.ts worker",
+    "issuer": "tsx src/run-service.ts issuer",
+    "start": "tsx src/run-service.ts idp",
+    "wallet:web": "tsx src/run-service.ts wallet",
+    "wallet": "tsx src/wallet-cli.ts"
+  },
+  "dependencies": {
+    "@noble/hashes": "^1.8.0",
+    "bbs-node-reference": "https://codeload.github.com/microsoft/bbs-node-reference/tar.gz/e43cce1d7c3174889dde33df9a1d2a6ba135bb52",
+    "express": "^5.1.0",
+    "oidc-provider": "9.15.1",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@babel/types": "8.1.3",
+    "@playwright/test": "^1.65.1",
+    "@types/express": "^5.0.0",
+    "@types/node": "22.20.7",
+    "@types/oidc-provider": "^9.0.0",
+    "cheerio": "^1.2.0",
+    "esbuild": "^0.28.2",
+    "fake-indexeddb": "^6.2.8",
+    "tough-cookie": "^6.1.0",
+    "tsx": "^4.20.0",
+    "typescript": "5.6.3"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}
