@@ -194,6 +194,36 @@ test('HTTP issuance, anonymous admission, OIDC code flow and signed ID token', {
   assert.equal(userinfo.email, `${persona.id}@personas.invalid`);
   assert.equal(userinfo.email_verified, false);
   assert.equal((await exchange()).status, 400);
+
+  // Keep the authenticated session cookies, as when an application logs out
+  // without ending its upstream IdP session.
+  for (const silent of [true, false]) {
+    const next = new URLSearchParams(params);
+    next.set('state', randomId());
+    next.set('nonce', randomId());
+    if (silent) next.set('prompt', 'none');
+    r = await browser(`${origin}/auth?${next}`);
+    let target: URL | undefined;
+    for (let i = 0; i < 15 && r.status >= 300 && r.status < 400; i++) {
+      const location = new URL(r.headers.get('location')!, origin);
+      if (location.port === '9999') { target = location; break; }
+      r = await browser(location.href);
+    }
+    if (silent) {
+      assert.ok(target);
+      assert.equal(target.searchParams.get('error'), 'login_required');
+      assert.equal(target.searchParams.get('code'), null);
+    } else {
+      assert.equal(target, undefined, 'Existing session must not authorize a new login');
+      assert.equal(r.status, 200);
+      const freshPage = await r.text();
+      assert.match(freshPage, /Sign in with your wallet/);
+      assert.match(freshPage, /No persona selected/);
+      assert.doesNotMatch(freshPage, new RegExp(persona.id));
+      const freshToken = freshPage.match(/data-token="([A-Za-z0-9_-]+)"/)![1];
+      assert.notEqual(freshToken, approvalToken);
+    }
+  }
   await new Promise(resolve => setTimeout(resolve, 50));
   collect();
   const output = diagnostics.join('');

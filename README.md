@@ -447,7 +447,10 @@ for the login form; this is sensitive, short-lived authentication material.
 
 Paste the signature into the login form. The wallet validates audience, key,
 persona, action, and expiry. The server binds the signature to the OIDC interaction
-cookie. The IdP automatically grants its single preconfigured GoToSocial client
+cookie. Every new IdP authorization request requires fresh persona approval,
+even when the browser retains an authenticated IdP session after application
+logout. Silent authorization (`prompt=none`) returns `login_required`; session
+cookies do not select a persona for a new sign-in. The IdP automatically grants its single preconfigured GoToSocial client
 only `openid email profile`; it is not a general multi-client consent service.
 GoToSocial chooses its own account username and retains its normal client OAuth
 and ActivityPub behavior. ID tokens are signed by `oidc-provider`. Profile/email

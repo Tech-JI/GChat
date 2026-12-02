@@ -88,7 +88,7 @@ for (const restart of [false, true]) {
             for (const cookie of response.headers.getSetCookie()) await jar.setCookie(cookie, url);
             return response;
           }
-          async function authorize(login = false, expectDenied = false) {
+          async function authorize(login = true, expectDenied = false) {
             const state = randomId();
             const params = new URLSearchParams({ client_id: 'gotosocial', redirect_uri: redirect,
               response_type: 'code', scope: 'openid email profile', state, nonce: randomId(),
@@ -163,6 +163,11 @@ for (const restart of [false, true]) {
         const bTokens = await exchange(code(await b.authorize(true)));
         assert.equal(aTokens.status, 200);
         assert.equal(bTokens.status, 200);
+        for (const persona of [a, b]) {
+          const silent = await persona.authorize(false);
+          assert.equal(silent.get('error'), 'login_required');
+          assert.equal(silent.get('code'), null);
+        }
         // Guard the enabled grant inventory: enabling refresh requires positive lifecycle coverage here.
         assert.equal(aTokens.body.refresh_token, undefined);
         const discovery = await (await fetch(`${origin}/.well-known/openid-configuration`)).json() as any;

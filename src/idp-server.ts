@@ -1,7 +1,7 @@
 import './runtime-logging.ts';
 import { diagnostic } from './diagnostics.ts';
 import express, { type ErrorRequestHandler } from 'express';
-import Provider from 'oidc-provider';
+import Provider, { interactionPolicy } from 'oidc-provider';
 import { z } from 'zod';
 import { BbsCrypto } from './crypto.ts';
 import { Personas } from './personas.ts';
@@ -32,6 +32,12 @@ function eligible(id: string) {
   try { return personas.active(id); }
   catch (error) { expirationQueue.revokePersona(id); throw error; }
 }
+const policy = interactionPolicy.base();
+// A session identifies the previous persona, not approval for a new sign-in.
+policy.get('login')!.checks.add(new interactionPolicy.Check(
+  'fresh_persona_approval', 'Fresh persona approval is required', 'login_required',
+  ctx => !ctx.oidc.result?.login,
+));
 const provider = new Provider(origin, {
   adapter: (model: string) => expirationQueue.oidcAdapter(model, id => {
     try { eligible(id); return true; } catch { return false; }
@@ -49,7 +55,7 @@ const provider = new Provider(origin, {
   claims: { openid: ['sub'], email: ['email', 'email_verified'] },
   scopes: ['openid', 'email', 'profile'],
   ttl: { Session: 3600, AccessToken: 300, IdToken: 300, Interaction: 300, Grant: 300 },
-  interactions: { url: (_ctx, interaction) => `/interaction/${interaction.uid}` },
+  interactions: { policy, url: (_ctx, interaction) => `/interaction/${interaction.uid}` },
   async findAccount(_ctx, id) {
     try { eligible(id); } catch { return undefined; }
     return { accountId: id, async claims() { eligible(id); return personas.claims(id); } };
@@ -183,6 +189,11 @@ const interactionErrors: ErrorRequestHandler = (_error, _req, res, _next) => {
   res.status(400).type('html').send(interactionFailure('Sign-in unavailable', 'The sign-in expired, was interrupted, or could not be verified.'));
 };
 app.use(['/interaction', '/wallet-return'], interactionErrors);
+app.use((_req, res, next) => {
+  // The provider adds an exact script hash for its session-switch form.
+  res.set('Content-Security-Policy', `default-src 'none'; script-src 'self'; form-action 'self' ${redirect.origin}; base-uri 'none'; frame-ancestors 'none'`);
+  next();
+});
 app.use(provider.callback());
 app.use(errors);
 app.listen(listenPort('IDP_PORT', Number(new URL(origin).port) || 3000), listenHost('IDP_HOST'), () => diagnostic('idp_ready'));

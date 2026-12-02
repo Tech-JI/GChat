@@ -114,8 +114,9 @@ test('browser onboarding, operator issuance, BBS registration, encrypted export 
   assert.equal(await restored.locator('#credentials p').count(), 1);
 
   // Different sites exercise Lax interaction cookies across the POST handoff.
-  const auth = idp + '/auth?' + new URLSearchParams({ client_id: 'gotosocial', redirect_uri: callbackUri, response_type: 'code', scope: 'openid', prompt: 'login', state: 'browser-fallback-test' });
-  for (const denied of [true, false]) {
+  const auth = idp + '/auth?' + new URLSearchParams({ client_id: 'gotosocial', redirect_uri: callbackUri, response_type: 'code', scope: 'openid', state: 'browser-fallback-test' });
+  for (const index of [-1, 0, 1]) {
+    const denied = index === -1;
     await page.setViewportSize({ width: denied ? 1280 : 375, height: 800 });
     await page.goto(auth);
     await page.locator('#redirect-wallet').waitFor();
@@ -131,6 +132,8 @@ test('browser onboarding, operator issuance, BBS registration, encrypted export 
     else {
       await page.fill('#passphrase', 'test wallet password'); await page.click('#unlock');
       await page.getByText('Wallet unlocked.', { exact: true }).waitFor();
+      assert.equal(await page.locator('#register').isEnabled(), true);
+      await page.selectOption('#persona', personas[index].receipt!.id);
       await page.click('#approve');
     }
     await page.getByRole('heading', { name: 'Return to sign-in' }).waitFor();
@@ -147,6 +150,17 @@ test('browser onboarding, operator issuance, BBS registration, encrypted export 
     assert.equal(callback.searchParams.get('state'), 'browser-fallback-test');
     assert.equal(callback.searchParams.get('error'), denied ? 'access_denied' : null);
     assert.equal(callback.searchParams.has('code'), !denied);
+    if (!denied) {
+      const response = await fetch(idp + '/token', { method: 'POST', headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: `Basic ${Buffer.from(`gotosocial:${admin}`).toString('base64')}`,
+      }, body: new URLSearchParams({ grant_type: 'authorization_code',
+        code: callback.searchParams.get('code')!, redirect_uri: callbackUri }) });
+      assert.equal(response.status, 200);
+      const tokens = await response.json() as { id_token: string };
+      const claims = JSON.parse(Buffer.from(tokens.id_token.split('.')[1], 'base64url').toString());
+      assert.equal(claims.sub, personas[index].receipt!.id);
+    }
     const replay = await fetch(idp + '/wallet-return', { method: 'POST', headers: { Origin: wallet, 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token }) });
     assert.equal(replay.status, 400);
   }
