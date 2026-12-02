@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { captureDiagnostics, diagnosticEnvironment } from '../src/diagnostics.ts';
 
@@ -26,6 +26,22 @@ async function run(command: string, args: string[], cwd = process.cwd(), extra: 
 
 export async function prepareElk() {
   await mkdir('.local/elk-home', { recursive: true, mode: 0o700 });
+  let built = false;
+  try {
+    await access(resolve(elkDirectory, '.output/server/index.mjs'));
+    built = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  if (!built) await buildElk();
+  // Certificates expire independently of the cached client build.
+  await mkdir('.local/elk-tls', { recursive: true, mode: 0o700 });
+  await run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+    '-keyout', elkKey, '-out', elkCertificate, '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1']);
+}
+
+async function buildElk() {
   const archive = resolve('.local/elk-0.15.0.tar.gz');
   let data: Buffer;
   try { data = await readFile(archive); } catch (error) {
@@ -60,8 +76,4 @@ export async function prepareElk() {
   await run(process.execPath, ['--import', 'tsx', 'scripts/prepare-translation-status.ts'], elkDirectory);
   console.log('Elk fixture: building pinned client');
   await run(resolve(elkDirectory, 'node_modules/.bin/nuxi'), ['build'], elkDirectory);
-  await mkdir('.local/elk-tls', { recursive: true, mode: 0o700 });
-  await run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
-    '-keyout', elkKey, '-out', elkCertificate, '-subj', '/CN=127.0.0.1',
-    '-addext', 'subjectAltName=IP:127.0.0.1']);
 }

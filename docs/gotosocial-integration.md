@@ -134,7 +134,7 @@ Run `npm run test:gotosocial-browser` with Playwright Chromium installed, or set
 `CHROMIUM_PATH` to an existing Chromium executable. This uses fresh real issuer,
 IdP, wallet, and GoToSocial processes. It takes approximately two minutes because
 it waits for an absolute persona deadline. The separate Elk acceptance is
-`npm run test:gotosocial-elk`; it builds the pinned Elk source before launching
+`npm run test:gotosocial-elk`; it prepares the pinned Elk build if missing before launching
 the same fresh service fixture.
 
 The 1280px and 375px GChat flows import both encrypted persona backups, switch selection,
@@ -187,8 +187,18 @@ risk; it does not claim the token query exposure is remediated. The test blocks
 third-party browser destinations and does not certify reverse-proxy logging in a
 deployment. Build prerequisites are Linux x64, Node 22+, pnpm registry access,
 OpenSSL, and Playwright Chromium. Dependencies and generated build output are
-cached under ignored `.local/elk-0.15.0` / `node_modules` paths; the archive and
-source checksum are verified on each invocation.
+cached under ignored `.local/elk-0.15.0` / `node_modules` paths. When
+`.local/elk-0.15.0/.output/server/index.mjs` exists, preparation reuses that build
+without downloading, installing dependencies, or rebuilding. TLS certificates
+are regenerated on every invocation independently of the build cache. Delete
+`.local/elk-0.15.0/.output` to force a rebuild after changing fixture build settings.
+Archive checksums are verified when preparing a missing build.
+
+GoToSocial similarly reuses `.local/gotosocial-0.22.3/gotosocial` when the binary
+exists and is executable. Otherwise it verifies and extracts the cached release
+archive, downloading it only when absent; GoToSocial is never compiled from source.
+Delete its distribution directory to force re-extraction. These local build
+caches are trusted; test databases and account state are still created fresh.
 
 ## Stream And Cleanup Observations
 

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 
@@ -9,6 +10,13 @@ export const distribution = resolve(`.local/gotosocial-${version}`);
 
 export async function installGoToSocial() {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Integration fixture currently supports Linux x64 only');
+  const binary = resolve(distribution, 'gotosocial');
+  try {
+    await access(binary, constants.X_OK);
+    return binary;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   const archive = resolve(`.local/gotosocial-${version}.tar.gz`);
   await mkdir('.local', { recursive: true, mode: 0o700 });
   let data: Buffer;
@@ -24,5 +32,5 @@ export async function installGoToSocial() {
   await mkdir(distribution, { recursive: true, mode: 0o700 });
   const extracted = spawnSync('tar', ['-xzf', archive, '-C', distribution], { encoding: 'utf8' });
   if (extracted.status !== 0) throw new Error('GoToSocial fixture extraction failed');
-  return resolve(distribution, 'gotosocial');
+  return binary;
 }
