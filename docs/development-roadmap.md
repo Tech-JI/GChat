@@ -301,6 +301,7 @@ active-active IdP or multi-worker deployment support.
 - Use Elk as the planned ActivityPub web-client base for the GoToSocial account surface; do not fork the Mastodon web frontend or make Elk responsible for the GChat OIDC provider interaction.
 - Build the wallet as a browser application on its own origin; optional PWA installation must not be required for use.
 - Integrate the encrypted IndexedDB vault and user-controlled encrypted exports from P1-2, with onboarding, unlock/lock, backup reminders, file import/export, and restore flows. Use standard file selection/download as the baseline, not mandatory File System Access APIs.
+- Let a new user obtain an initial credential entirely through the browser wallet, including requesting issuer approval, handling pending/denied/expired approval states, receiving and validating the issued credential, and storing it in the encrypted vault without CLI commands. Keep eligibility verification and approval with the issuer/operator; never expose operator admin tokens to the wallet or put approval tokens or credentials in URLs or logs.
 - Provide credential import and validation.
 - Create and manage independent personas with explicit absolute expiration dates.
 - Show issuer, credential validity, persona expiry, and GoToSocial account association where known.
