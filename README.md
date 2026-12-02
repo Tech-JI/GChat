@@ -97,16 +97,19 @@ Stop an already-running demo before doing this. The explicit callback updates
 saved configuration on restart without deleting existing keys or personas. Do
 not use `--reset`. Wait for `idp_ready` before continuing.
 
-In terminal 2, start the wallet using the actual saved IdP origin:
+In terminal 2, start the wallet with the saved IdP and issuer configuration:
 
 ```sh
 IDP_ORIGIN="$(jq -r .idpOrigin .local/demo.json)" \
+  ISSUER_ORIGIN="$(jq -r .issuerOrigin .local/demo.json)" \
+  ISSUER_PUBLIC_KEY="$(jq -r .issuerKey .local/demo.json)" \
   WALLET_ORIGIN=http://127.0.0.1:3002 npm run wallet:web
 ```
 
-The demo IdP uses that wallet origin by default. Loopback HTTP is a browser
-secure context for this local wallet. Use a current Chromium-based browser with
-Web Crypto Ed25519 support; use the wallet popup or **Continue in this tab** when signing in.
+The demo configures the same wallet origin on the issuer and IdP. Loopback HTTP
+is a browser secure context for this local wallet. Use a current Chromium-based
+browser with Web Crypto Ed25519 support; use the wallet popup or **Continue in
+this tab** when signing in.
 
 ### 3. Configure and start GoToSocial
 
@@ -200,31 +203,31 @@ before signing in; do not bypass them. If a port is occupied, stop the conflicti
 service or consistently update the listeners, proxies, and callback. Changing
 GoToSocial's host after creating its database is not a routine port change.
 
-### 5. Issue a persona and sign in
+### 5. Create a browser persona and sign in
 
-Follow [Manual verification and wallet](#manual-verification-and-wallet) below
-to issue a credential and create `.local/alice.json` with a future expiration.
-Those commands use the running demo's actual origins. Existing valid personas
-can be reused; wallet creation refuses to overwrite existing files.
+After the wallet server is running, open `http://127.0.0.1:3002`. Create a vault
+with a strong passphrase of at least 12 bytes and keep it separate from your
+backups. The wallet stores its encrypted vault in this browser profile; clearing
+site data or losing the passphrase can make its keys unrecoverable.
 
-Create an owned, mode-0600 `.local/passphrase` file in a private editor containing
-a strong passphrase of at least 12 bytes. Do not put the passphrase in shell
-arguments or enable shell tracing. Export Alice's persona and adjacent receipt:
+Request a credential from the wallet. The request reference is not a bearer
+token. An operator must verify eligibility and approve or deny the request using
+the issuer's operator API; the wallet never receives the operator token. Check
+the request status in the wallet, then explicitly receive the approved credential.
+Choose that credential, set a future persona expiration within seven days, and
+confirm registration with the IdP.
 
-```sh
-npm run wallet -- backup --file .local/alice.json \
-  --output .local/alice-backup.json --passphrase-file .local/passphrase
-```
-
-Use an unused output filename for each backup. Keep the encrypted backup and its
-passphrase safe; the browser wallet supports encrypted exports but cannot recover lost keys.
+Export an encrypted full-wallet backup using a separate backup passphrase. Keep
+the export and passphrase safe, and verify the downloaded file is present. The
+wallet's export status only confirms that a file was generated, not that it was
+saved successfully. You can later import this backup into a restored browser
+vault.
 
 1. Open **https://127.0.0.1:8843** and choose Elk's sign-in action.
 2. Enter **127.0.0.1:8443** as the server, not the Elk or IdP address.
 3. On GoToSocial, choose **Local personas** if asked for a login method.
-4. On the GChat IdP page, choose **Open wallet**. Create or unlock the browser
-   vault and import `.local/alice-backup.json` using its backup passphrase.
-5. Select Alice's persona, check its expiration, and explicitly approve. Complete
+4. On the GChat IdP page, choose **Open wallet** and unlock the vault.
+5. Select the persona, check its expiration, and explicitly approve. Complete
    GoToSocial's username provisioning and OAuth consent when prompted.
 6. After returning to Elk, open the home timeline and compose a test post. A new
    local instance has no followed accounts, so an initially empty timeline is normal.
