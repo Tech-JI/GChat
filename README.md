@@ -212,10 +212,46 @@ site data or losing the passphrase can make its keys unrecoverable.
 
 Request a credential from the wallet. The request reference is not a bearer
 token. An operator must verify eligibility and approve or deny the request using
-the issuer's operator API; the wallet never receives the operator token. Check
-the request status in the wallet, then explicitly receive the approved credential.
-Choose that credential, set a future persona expiration within seven days, and
-confirm registration with the IdP.
+the issuer's operator API; the wallet never receives the operator token. There
+is no operator UI. In another terminal, run the following from the repository
+root while GChat is running. Disable shell tracing before handling secrets and
+list the requests:
+
+```sh
+set +x
+ISSUER=$(jq -r .issuerOrigin .local/demo.json)
+jq -r '"Authorization: Bearer " + .adminToken' .local/demo.json |
+  curl -fsS "$ISSUER/credential-requests" -H @- |
+  jq .
+```
+
+Match the returned `id` to the request reference displayed in the browser wallet.
+Verify eligibility outside this system before approving, then set the request ID
+and decision:
+
+```sh
+REQUEST_ID='paste-the-wallet-request-reference-here'
+DECISION=approved  # Set to denied to reject the request.
+jq -r '"Authorization: Bearer " + .adminToken' .local/demo.json |
+  curl -fsS -X POST "$ISSUER/credential-decision" \
+    -H @- \
+    -H 'Content-Type: application/json' \
+    --data "$(jq -nc \
+      --arg id "$REQUEST_ID" \
+      --arg state "$DECISION" \
+      '{id: $id, state: $state}')"
+```
+
+The response is `{"state":"approved"}` or `{"state":"denied"}`. Return to the
+wallet, check the request status, then explicitly receive the approved
+credential. Requests expire five minutes after creation, including the time to
+receive an approved credential. Restarting GChat also invalidates outstanding
+requests. Create a new wallet request if the previous one expired or was denied.
+The `/approve` endpoint in the CLI recipe below does not approve browser-wallet
+requests.
+
+Choose the received credential, set a future persona expiration within seven
+days, and confirm registration with the IdP.
 
 Export an encrypted full-wallet backup using a separate backup passphrase. Keep
 the export and passphrase safe, and verify the downloaded file is present. The
