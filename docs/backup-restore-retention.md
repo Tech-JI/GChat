@@ -1,195 +1,128 @@
-# Backup, Restore, And Retention
+# Server Backup, Restore, and Retention Policy
 
-P1-7 defines the server recovery contract and implements offline authentication
-DB invalidation. This is not wallet recovery, an automatic backup service, or
-public deployment approval. Follow [deployment boundaries](production-deployment.md)
-and the P3-7 reviews. Operators must rehearse their actual storage/encryption and
-GoToSocial recovery procedures before admitting real users.
+> **Scope:** Milestone `P1-7` defines the **server-side** backup/retention policy
+> and provides the offline SQLite restore tool (`npm run server:restore`). It is
+> completely separate from user-controlled [wallet backups](wallet-storage.md) and
+> does not provide automated backup scheduling or GoToSocial token revocation.
+> Rehearse this runbook end to end before admitting real users.
 
-## Ownership And Backup Scope
+## Roles, targets, and encryption rules
 
-The deployment operator owns daily backups, deletion checks and recovery drills;
-a separate authorized custodian holds the recovery passphrase/private decryption
-key. Record named owners and substitutes outside application telemetry. Target
-RPO is 24 hours and target RTO is one working day, not a guarantee: missing
-lifecycle records or incomplete reconciliation require a longer closed outage.
+- **Ownership:** Deployment operators run daily backups, retention cleanup, and
+  quarterly restore drills; a **separate custodian** holds the private decryption
+  key/passphrase (separate upload/delete permissions from decryption permissions).
+- **Targets (not guarantees):** RPO <= **24 hours**, RTO <= **1 business day**. If
+  post-snapshot account mappings cannot be reconciled cleanly, keep services offline
+  longer rather than opening traffic early.
+- **Archive encryption:** Use a vetted authenticated encryption tool (such as `age`
+  with an offline recipient key) inside `0700` staging directories (`0600` files,
+  `umask 0077`). Never invent custom archive crypto, reuse wallet envelopes for
+  server backups, or pass passphrases in `argv`, shell history, or co-located bucket
+  files.
 
-Use a reviewed authenticated-encryption backup tool (for example age with an
-operator-managed recipient) and private staging directories (0700, files 0600,
-umask 0077). Encryption, off-host transport, scheduling and retention are operator
-responsibilities, not implemented by the restore command. Never invent archive
-cryptography or use the wallet envelope for server archives. Test decryption with
-the separately held recovery key before relying on a backup. Do not put a
-passphrase in argv, shell history, the archive, its bucket, or a co-located file.
-Separate backup upload/delete access from recovery-key access; restrict both to
-named operators and audit access without persona identifiers. Encrypt transport
-and storage; an encrypted archive is still sensitive.
+### What goes into an encrypted recovery set (and what never does)
 
-| Include in private encrypted recovery sets | Handling |
-| --- | --- |
-| Authentication SQLite DB | Contains personas, expiration jobs, private OIDC state and bearer artifacts. Preserve all tables; restoration clears provider rows. |
-| Issuer key file | Contains signing seed; retain exact identity/public-key metadata. Never regenerate it as a recovery shortcut. |
-| IdP key file | Contains RSA signing private key and cookie keys. Treat as credential material even after provider rows are cleared. |
-| Reviewed configuration, release/lockfile hashes, schema version and origin inventory | Bind a recovery set to its original issuer, client and GoToSocial origins. Do not guess changed origins. |
-| GoToSocial DB/media/configuration | Back up using the pinned release's supported offline procedure under its own UID. Preserve account mappings and deletion state. |
-| Client/operator secrets | Prefer independently recoverable secret-manager versions. If archived, isolate access and replace/revoke after restoration. Never recover revoked secrets as current credentials. |
+| Artifact | Include? | Rules |
+| --- | --- | --- |
+| **Authentication SQLite DB (`AUTH_DB`)** | **Yes** | Contains personas, expiration jobs, and OIDC state. Capture via SQLite backup API; wipe `oidc` rows with `server:restore` before use. |
+| **Issuer BBS key file (`ISSUER_KEY_FILE`)** | **Yes** | Contains signing seed and public key. Never regenerate as a shortcut. |
+| **IdP key file (`IDP_KEYS_FILE`)** | **Yes** | Contains RS256 private signing key and cookie secrets. |
+| **Config, lockfile hashes, schema version & origin inventory** | **Yes** | Restores must use the exact original issuer, IdP, wallet, and GoToSocial origins. |
+| **GoToSocial DB, media & config** | **Yes** | Capture at the same maintenance boundary under GoToSocial's UID using its supported offline backup procedure. |
+| **Operator & OIDC client secrets** | *Prefer secret manager* | If archived, restrict custody and rotate/revoke during restoration (never reinstate previously revoked secrets). |
+| **Logs, `.local/gts-integration-*`, crash dumps, wallet files** | **NEVER** | Exclude raw GoToSocial callback logs, diagnostics, browser profiles, and user wallets. |
 
-Exclude logs (especially unchanged GoToSocial callback logs), test artifacts,
-traces, core dumps, browser profiles and wallet files. Server archives never
-contain users' BBS secrets or persona private keys. User-controlled encrypted
-[wallet exports](wallet-storage.md) stay local to their owners, with separately
-stored passphrases; server schedules neither collect nor delete them. A wallet
-import cannot revive an expired identity or repair lost server records.
+## Consistent backup capture procedure
 
-## Consistent Capture
+*(Note: Normal service restarts with existing live files preserve OIDC sessions and
+must **not** run `server:restore`.)*
 
-1. Close public admission/login, issuer approval and GoToSocial traffic at the
-   edge; stop issuer, IdP, worker and GoToSocial writers, including background
-   tasks. Prevent automatic restarts. Record capture time and release privately.
-2. With the authentication services stopped, use SQLite's backup API or the
-   SQLite CLI `.backup` into an unused private staging path. This includes
-   committed WAL state. Never copy just a live `.db`, delete WAL/SHM to force a
-   clean start, or mix sidecars from another snapshot. Check `PRAGMA
-   integrity_check` and `PRAGMA user_version` on the staged database. Coordinate
-   GoToSocial's capture at the same closed maintenance boundary.
-3. Include the matching key/configuration files in the encrypted recovery set.
-   Record encrypted-set checksums, component versions and capture boundary in a
-   private manifest. Flush files and directories with the backup tool's supported
-   durability procedure before publishing the archive; verify decryptability and
-   integrity in isolation. Do not overwrite the last verified recovery set.
-4. Resume the unchanged live services. Remove plaintext staging promptly after
-   verification, within 24 hours. Do not upload staging to general CI storage.
+1. **Quiesce & stop writers:** Block external admission, login, issuer approval, and
+   GoToSocial traffic at the proxy edge; stop the issuer, IdP, worker, and
+   GoToSocial (disabling auto-restart).
+2. **Stage SQLite safely:** Use SQLite's `.backup` command or backup API to write
+   `AUTH_DB` (including committed WAL state) to a fresh `0700` staging directory—never
+   copy a raw `.db` while ignoring `-wal`/`-shm` or mix sidecars from different runs.
+   Verify `PRAGMA integrity_check` and `PRAGMA user_version` on the staged file, and
+   capture GoToSocial's backup at the same boundary.
+3. **Encrypt & verify:** Bundle the staged DB, key files, config, and version
+   manifest into an encrypted archive, `fsync` before publishing, and test
+   decryption + checksums in isolation without overwriting the previous good backup.
+4. **Resume & clean staging:** Restart live services and delete plaintext staging
+   files within **24 hours**.
 
-An interrupted capture is not a verified backup. Keep the previous verified set;
-remove partial output only after confirming no backup process owns it. A normal
-restart with unchanged DB/key files preserves provider state and must **not** run
-the restore invalidation command.
+## Offline restore runbook
 
-## Restore Runbook
-
-1. Fence the old deployment and keep all restored services offline, with no
-   public traffic, outbound federation, or automatic service startup. Disable
-   collection of raw command output. Restore into a new private staging directory,
-   never over a live database. Use the reviewed runtime/release and validate
-   manifest, decryption, integrity, permissions, schema and original origins.
-   Restore sidecars only as part of their consistent SQLite set, never from the
-   old live directory. Keep the incident's current state privately for comparison
-   within the same seven-day recovery-copy limit.
-2. Reconcile against the newest trustworthy lifecycle state before opening
-   traffic. A snapshot cannot recover post-backup personas, public-key uniqueness
-   records, revocations or pending jobs. Preserve newer identity/deadline records
-   and account bindings; never extend deadlines or infer keys from GoToSocial
-   email addresses. Reconcile GoToSocial local persona accounts with the restored
-   records through its supported administrative interface. Suspend/quarantine
-   orphan accounts; do not silently recreate identities or accept wallet receipts
-   as authoritative server state. If completeness cannot be established, keep
-   admission and authentication closed. Waiting seven days alone does not repair
-   lost uniqueness records. There is no automated merge or lost-record recovery.
-3. On the isolated authentication DB, run:
+1. **Fence & stage offline:** Permanently fence the old host/instance. Keep all
+   restored services offline (no public traffic, no outbound federation, no
+   auto-start). Decrypt into a clean `0700` staging directory and verify checksums,
+   `0600` permissions, schema version, and original origins. Keep the failed
+   instance's disk image privately (<= 7 days) for comparison.
+2. **Reconcile post-snapshot state:** A backup cannot know about personas registered
+   *after* the snapshot was taken. Compare GoToSocial accounts against restored
+   `AUTH_DB` persona records via GoToSocial's admin tools: quarantine/suspend
+   orphaned accounts, preserve newer deadlines/bindings where trustworthy, and never
+   extend deadlines or trust client wallet receipts as authoritative server state.
+   **If you cannot establish completeness, keep admission and login closed.**
+3. **Wipe OIDC bearer state & reopen jobs on staged `AUTH_DB`:**
 
    ```sh
    npm run server:restore -- --offline-staging /private/staging/auth.db
    ```
 
-   The command requires an existing owned private file, schema version 1,
-   SQLite integrity, and matching jobs/deadlines for every persona. It deletes
-   **all** `oidc` rows, including consumed/unconsumed codes, sessions, grants,
-   access/refresh tokens, interactions, unbound artifacts and future model names.
-   In the same durable transaction it resets every job's completion, retry time
-   and attempts, retaining persona IDs, public keys, absolute expiry, origin and
-   bound GoToSocial account ID. This permits rechecking suspension even when a
-   GoToSocial restore rolled it back. Missing jobs/deadline mismatches fail closed
-   and require reviewed reconciliation, not invented origins. The command is
-   idempotent while offline. It does not prove that services were stopped and is
-   destructive if run on a live DB; `--offline-staging` is an operator assertion,
-   not a process fence.
-4. Restart issuer/IdP only in isolation after invalidation; memory-only approvals,
-   challenges and wallet capabilities must be discarded. Retaining signing/cookie
-   keys does not retain database sessions after the wipe. Key rotation alone is
-   not a substitute for clearing opaque bearer artifacts. Already-issued signed
-   ID tokens remain cryptographically valid until expiry (currently 300 seconds).
-   Keep relying-party callbacks closed for at least 300 seconds plus the reviewed
-   clock-skew allowance after the last possible issuance by the fenced old IdP;
-   verify synchronized clocks. Review each relying party's cached state. Suspected
-   signing/cookie key exposure requires a separately reviewed rotation incident,
-   not reuse of known-compromised keys.
-5. Revoke GoToSocial OAuth tokens, client/browser sessions and pending upstream
-   login state using the pinned deployment's supported administration procedures;
-   also invalidate any Elk session state. The authentication DB command cannot do
-   this. If the deployment lacks a verified way to invalidate these, keep it
-   closed. Rotate/revoke worker and client secrets with coordinated configuration,
-   provisioning a fresh worker token after global GoToSocial token invalidation.
-   Do not modify GoToSocial tables with ad hoc SQL.
-6. Run one worker against the original GoToSocial origin on the isolated network.
-   Review all overdue jobs, including formerly completed jobs, until suspension
-   is confirmed. Missing/ambiguous accounts and API failures stay pending; they
-   are not successful deletion. Bound IDs are preserved because suspension may
-   erase email metadata. Wrong bindings require investigation, never blind
-   suspension. Future jobs retain their original deadlines.
-7. Verify old codes, cookies, grants and bearer tokens fail; fresh login for a
-   surviving unexpired persona works; expired personas fail at the IdP; worker
-   suspension and GoToSocial token rejection work. Check persona isolation,
-   ephemeral-state invalidation and retention configuration. Record only aggregate
-   results and release/backup identifiers. Promote the verified set while stopped,
-   retain fencing of the old instance, and reopen only after operator sign-off.
+   What this command does inside one atomic SQLite transaction (after checking
+   ownership, `0600` mode, `user_version = 1`, `integrity_check`, and matching
+   persona/job deadlines):
+   - Deletes **every** row in `oidc` (sessions, grants, consumed/unconsumed codes,
+     access/refresh tokens, interactions).
+   - Resets every expiration job's completion status, retry timer, and attempt count
+     while preserving persona IDs, public keys, `expiresAt`, target origin, and
+     bound GoToSocial account IDs—so the worker re-verifies suspension even if
+     GoToSocial also rolled back.
+   *(Note: `--offline-staging` is an operator assertion, not an automatic process
+   lock—never run it against a running IdP!)*
+4. **Wait out in-flight ID tokens:** Signed ID tokens have a 300s TTL. Keep relying
+   party callbacks closed for at least **300 seconds + clock-skew margin** after the
+   old IdP was fenced before starting the restored issuer and IdP on an isolated
+   network. (If `IDP_KEYS_FILE` itself may have leaked, perform a full key-compromise
+   incident rather than reusing keys.)
+5. **Revoke GoToSocial & client sessions:** Use GoToSocial's supported admin
+   procedures to revoke all GoToSocial OAuth tokens, browser sessions, and Elk
+   sessions (`server:restore` only cleans GChat's `AUTH_DB`, not GoToSocial). Rotate
+   the OIDC client secret and provision a fresh worker admin token.
+6. **Run worker reconciliation in isolation:** Start a single expiration worker
+   against the isolated GoToSocial instance and let it recheck and confirm all
+   overdue jobs (including previously completed ones). Investigate any mismatched
+   account bindings manually.
+7. **Acceptance checks before reopening traffic:** Confirm old codes/cookies/tokens
+   fail, an unexpired persona can log in fresh, an expired persona is rejected at
+   both the IdP and GoToSocial, and metrics/logs are clean. Promote the staged files
+   while stopped and reopen edge traffic only after operator sign-off.
 
-A crash before the preparation transaction commits leaves the original state;
-a crash after commit leaves cleared provider state and reset jobs. After any
-interruption keep staging offline, rerun preparation and repeat reconciliation
-and acceptance. SQLite recovery is not proof against power loss in storage that
-lies about fsync. Never use a success message alone as permission to serve.
+## Retention windows and tombstone rules
 
-## Retention And Cleanup Ordering
+| Data category | Maximum retention | Notes |
+| --- | --- | --- |
+| **Encrypted server recovery sets** | **7 days** | Daily capture; no weekly/monthly archives. Enforce automated + verified daily expiry across all buckets/versions. |
+| **Plaintext restore staging** | **24 hours** | Delete immediately after backup verification or restore completion. |
+| **Unchanged GoToSocial logs & crash/test artifacts** | **24 hours** | Never include in backups (see [sensitive-logging.md](sensitive-logging.md)). |
+| **Sanitized service diagnostics** | **7 days** | Aggregate fixed-category events only. |
+| **OIDC provider rows (`oidc` table)** | TTL / lazy delete | Denied immediately on expiry; wiped on offline restore. |
+| **Personas & expiration jobs (`personas`, `expiration_jobs`)** | **Deployment lifetime** | Retained permanently as public-key/ID uniqueness tombstones and worker reconciliation records (counts toward the 10,000-persona cap; compaction is future `P2-6` work). |
+| **User wallet exports** | User-controlled | Stored locally by users; changing a passphrase does not invalidate old backup files. |
 
-| State | Policy |
-| --- | --- |
-| Encrypted server recovery sets, including keys and incident copies | Daily capture, maximum 7 days from capture, no weekly/monthly archive tier. Check daily and delete versions before they exceed the limit; check again after missed runs. Alert on failed capture/deletion. Do not silently extend retention for a failed backup. |
-| Plaintext recovery staging | Remove after verification/incident work, within 24 hours; an ongoing isolated recovery must be explicitly owned and reviewed daily. |
-| Provider artifacts | Exact eligibility/TTL denial already applies. Lazy deletion only today; no installed periodic sweep. Retain remaining rows until provider removal or offline restore wipe. |
-| Persona identity/public-key/deadline records | Retain for the deployment lifetime as uniqueness tombstones, including expired personas. No automatic deletion or identity reuse. |
-| Expiration jobs, including completed jobs and bound account IDs | Retain for the deployment lifetime for late provisioning, retries and restore reconciliation. No age-based pruning. |
-| Diagnostics, unchanged GoToSocial logs and test artifacts | Follow [sensitive logging](sensitive-logging.md): diagnostics at most 7 days, unchanged GoToSocial logs and crash artifacts at most 24 hours, no backup inclusion. |
-| Wallet exports | User controlled; retain only as needed, test restores, separate passphrase from exports. Changing a passphrase does not invalidate older copies. |
+**Decommissioning & physical storage caveat:** When retiring a deployment, fence
+traffic, revoke external tokens, finish pending worker suspensions, stop writers,
+and delete `.db`/`-wal`/`-shm` and key files together, expiring remaining backups
+within 7 days. Remember that SQLite `DELETE` and file `unlink` do not erase SSD
+wear-leveling blocks, ZFS/EBS snapshots, S3 object versions, or federated remote
+ActivityPub copies—never use storage providers with mandatory retention > 7 days.
 
-Required future cleanup order (P2-6): enforce absolute persona ineligibility;
-remove its provider artifacts and expired provider rows; confirm worker
-suspension; only then consider compacting completed jobs and persona records into
-reviewed minimal tombstones. Never drop uncompleted jobs, unknown-account jobs,
-consumed-artifact protection or public-key uniqueness to reclaim capacity. Retain
-identity ID/public-key uniqueness and deadline plus the job origin/account binding
-needed for every still-restorable snapshot. Seven days is a backup lifetime,
-**not** authorization to delete tombstones: late provisioning and missing
-reconciliation have no proven finite bound. The current 10,000-persona cap counts
-retained records; reaching it requires capacity review, not deleting expired
-identities. Automated compaction and physical reclamation remain P2-6 work.
+## Automated & operational verification
 
-On decommission fence all services, revoke external credentials, finish or
-explicitly resolve outstanding enforcement and stop writers before removing live
-DB/WAL/SHM and key files together. Expire remaining backups within seven days.
-Deletion of rows/files is not physical erasure: WAL, freelists, SSDs, snapshots,
-replicas, cloud object versions, soft-delete/trash and immutable retention may
-retain bytes. Inventory all copies and configure version/snapshot expiry before
-use; a provider with a longer mandatory retention period does not meet this
-policy. Encryption reduces exposure but does not prove erasure or rollback
-freshness; copied decryption keys and old valid archives remain usable. No claim
-of remote ActivityPub erasure follows from these operations.
-
-## Verification
-
-`test/server-restore.test.ts` uses disposable isolated SQLite databases to replay
-an older snapshot after code consumption/session deletion, clear all provider
-models, preserve identities and deadlines, reject key reuse, retry completed jobs
-against a simulated rolled-back GoToSocial account, and admit fresh provider state.
-It kills a child mid-transaction to verify crash rollback and safe rerun, tests
-idempotency, and rejects incompatible/inconsistent/unsafe input without exposing
-raw errors. These are storage/adapter tests, not an installed backup-tool or live
-GoToSocial restore certification. Existing HTTP expiry/restart and GoToSocial
-integration tests remain separate gates.
-
-Before deployment, after storage/schema/provider changes, and at least quarterly,
-rehearse the complete runbook on an isolated clone using synthetic accounts and
-no outbound federation. Include lost post-snapshot records, clock skew, missing
-keys, decryption failure, crash/retry, token invalidation at both services and
-backup deletion/version expiry. Record duration, achieved RPO, failures and
-operator sign-off privately; keep shared reports secret-free. Failure leaves the
-restore gate closed.
+- **Automated suite (`test/server-restore.test.ts`):** Tests replaying an older DB
+  snapshot, verifying total `oidc` wipe, public-key reuse rejection, re-execution of
+  rolled-back suspension jobs, mid-transaction `SIGKILL` rollback, idempotency, and
+  corrupt/unsafe file rejection.
+- **Mandatory operator drills:** Rehearse the full runbook on an isolated clone
+  before launch, after schema/`oidc-provider` updates, and **at least quarterly**.

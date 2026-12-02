@@ -1,51 +1,68 @@
-# External GoToSocial expiration worker
+# External GoToSocial Expiration Worker
 
-## Behavior and consequences
+The expiration worker (`src/expiration-worker.ts`) enforces persona deadlines on
+GoToSocial without patching GoToSocial or touching GoToSocial's SQLite database.
 
-No GoToSocial patch is required. On v0.22.3 the worker uses:
+While the GChat IdP immediately blocks new logins at `now >= persona.expiresAt`,
+already-issued GoToSocial OAuth tokens stay active until this worker suspends the
+account via GoToSocial's admin HTTP API.
 
-- `GET /api/v1/admin/accounts?local=true&email=...` for an exact persona-email mapping.
-- `GET /api/v1/admin/accounts/{id}` to inspect suspension state.
-- `POST /api/v1/admin/accounts/{id}/action` with `type=suspend` to expire access.
+## How suspension works (and why acknowledgment is required)
 
-**GoToSocial suspension invokes account deletion processing. This is not a
-reversible login lock. It can remove posts, media, relationships, and other
-account data and send federated deletion activities.** This implementation
-therefore requires `GTS_EXPIRATION_ACTION=suspend-and-delete` explicitly. No
-suspension is automatically enabled against an existing deployment.
+On GoToSocial v0.22.3, the worker calls three admin endpoints:
 
-The real integration test verifies that a token issued before expiry can no
-longer verify credentials or create posts after suspension. It also verifies
-that a nonexpired account remains usable. This is behavioral invalidation of
-existing access, not a claim that every token row was individually deleted.
-Completion means the admin API confirms suspension; it does not certify that all
-asynchronous cleanup or remote deletion has finished. Remote copies may persist.
+1. `GET /api/v1/admin/accounts?local=true&email=<sub>@personas.invalid` — Finds the
+   exact local account matching the persona's synthetic email.
+2. `GET /api/v1/admin/accounts/{id}` — Checks current suspension state.
+3. `POST /api/v1/admin/accounts/{id}/action` (`type=suspend`) — Suspends the account.
 
-## Configuration
+> **Destructive action warning:** In GoToSocial v0.22.3, **suspending an account
+> triggers asynchronous account deletion**—not a reversible login lock. It can
+> delete posts, media, follows, and account metadata, and dispatch federated
+> `Delete` activities. Because of this, the worker refuses to start unless you
+> explicitly set `GTS_EXPIRATION_ACTION=suspend-and-delete`.
 
-Run the IdP with a durable queue path **before registering accounts**:
+What "completed" means:
+
+- Once GoToSocial's admin API confirms the account is suspended, old OAuth tokens
+  can no longer verify credentials or create posts (while other unexpired personas
+  keep working).
+- Completion confirms **API suspension**, not that GoToSocial's background cleanup
+  has wiped every local database/media byte or that federated peers honored deletion.
+
+## Setup and configuration
+
+### 1. Ensure the IdP uses a shared durable SQLite path
+
+Start the IdP with `AUTH_DB` **before** registering personas (`npm run demo` uses
+`.local/auth.db` automatically):
 
 ```sh
 export AUTH_DB="$PWD/.local/auth.db"
 npm start
 ```
 
-The other IdP environment variables from README.md are still required. The demo
-uses this database by default and records it in `.local/demo.json`. Personas,
-OIDC model records, and expiration jobs share this authentication-layer SQLite
-database, separate from GoToSocial's database. Legacy jobs remain intact, but
-persona keys/records from a previous in-memory IdP cannot be reconstructed from
-them.
+Personas, `oidc-provider` records, and expiration jobs live together in this SQLite
+database (never inside GoToSocial's database directory).
 
-Obtain a GoToSocial user access token for a dedicated operator with admin rights
-and scopes `admin:read:accounts admin:write:accounts`. Use the normal application
-OAuth authorization flow. A client-credentials/application token is insufficient.
-Do not give ordinary persona users administrative roles or tokens. Keep the
-operator account outside the temporary-persona enrollment flow, so expiration of
-the operator cannot disable the worker. Manual revocation and persistent *user*
-accounts remain out of scope; the operator is a service-administration prerequisite.
+### 2. Provision a dedicated GoToSocial operator token
 
-Run one worker per queue/GoToSocial origin:
+Create a permanent non-persona GoToSocial admin account (outside the temporary
+persona OIDC flow so the operator never auto-expires) and obtain a **user** OAuth
+access token with scopes:
+
+```text
+admin:read:accounts admin:write:accounts
+```
+
+*(Client-credentials / application tokens are rejected by GoToSocial's admin API.)*
+Save the token in an owned `0600` regular file inside a `0700` directory—never pass
+tokens on the command line.
+
+### 3. Start a single worker instance
+
+Run **one** worker per `AUTH_DB` / GoToSocial origin (multi-worker leases are not
+implemented):
 
 ```sh
 export AUTH_DB="$PWD/.local/auth.db"
@@ -55,89 +72,46 @@ export GTS_EXPIRATION_ACTION="suspend-and-delete"
 npm run worker
 ```
 
-Provision the token file as an owned regular file, mode 0600, in a private
-0700 directory. Never paste the token into argv or shell history. See
-[production deployment boundaries](production-deployment.md) for service ownership,
-rotation, shared-database trust, proxy controls, and failure handling.
+- **Polling & single-shot mode:** `EXPIRATION_POLL_MS` defaults to `1000` (valid
+  range: `100`–`60000`). Pass `--once` (`npm run worker -- --once`) to process a
+  single batch of up to 100 due jobs and exit.
+- **Origin & email safety:** Use `https://` for non-loopback deployments (see
+  [production-deployment.md](production-deployment.md)). The worker rejects URLs
+  with embedded credentials, disables HTTP redirects, uses bounded request timeouts,
+  and must match the GoToSocial origin derived from the IdP's `GTS_REDIRECT_URI`.
+  Keep `@personas.invalid` exclusive to this IdP and keep `oidc-link-existing: false`
+  in GoToSocial.
 
-Use HTTPS for non-loopback origins. The worker does not follow redirects, does
-not accept a URL with embedded credentials, and uses bounded request timeouts.
-The IdP and worker must share the same authentication database file and agree on GoToSocial's origin;
-the IdP derives the origin from its configured GoToSocial callback, never from a
-user request. Keep the `.invalid` persona-email convention exclusive to this IdP,
-and leave OIDC email-based account linking disabled.
+## Reliability, retries, and eventual consistency
 
-`EXPIRATION_POLL_MS` defaults to 1000 (range 100 to 60000). `npm run worker --
---once` processes one batch and exits, for supervisors/scheduled runs. Protect the
-environment and queue directory; new queue files are created with mode 0600. Do
-not store this database in GoToSocial's database path.
+- **Two-phase account binding & confirmation:**
+  1. On the first exact local email match, the worker durably records the GoToSocial
+     account `id` in SQLite *before* posting `suspend` (ambiguous, remote, or
+     changed email mappings fail closed).
+  2. After posting `suspend`, a subsequent poll verifies `suspended === true` via
+     `GET /api/v1/admin/accounts/{id}` (using the saved ID even if suspension
+     cleared the account's email) before marking the job complete. If the worker
+     crashes mid-request, restarting reconciles cleanly.
+- **Backoff & late provisioning:** Jobs never run before `expiresAt`. HTTP errors,
+  timeouts, conflicts, and `404`s (missing accounts) retry with exponential backoff
+  from **1s up to 60s**. Missing accounts stay pending on purpose because a user may
+  register a persona at the IdP and finish GoToSocial OIDC provisioning later.
+- **Eventual enforcement:** During worker downtime, queue backlogs, rate limits, or
+  GoToSocial background processing, expired GoToSocial OAuth tokens and already-open
+  streams can remain usable past `expiresAt`. Monitor worker exits,
+  `expiration_retry` events, overdue job age, disk space, and operator token
+  validity.
+- **Privacy & database retention:** `AUTH_DB` stores only persona IDs, public keys,
+  `expiresAt`, queue state, and OIDC payloads—never BBS credentials, proofs, or
+  person-level identifiers. Expired persona rows and completed jobs are kept as
+  uniqueness and restore-reconciliation tombstones (see
+  [backup-restore-retention.md](backup-restore-retention.md)).
 
-Provider account resolution rechecks the persona's original absolute `expiresAt`
-for reused authorization sessions, authorization-code exchange, and UserInfo.
-At `expiresAt <= now`, the lookup fails and all OIDC model rows carrying that
-account ID are transactionally deleted, including sessions, grants, codes, and
-tokens. This is account-scoped and does not change the stored persona expiry.
-The deployment enables only the authorization-code grant and does not expose
-token introspection. GoToSocial application tokens are enforced only by the
-separate eventual suspension worker. Requests already accepted and active
-streams may outlive the boundary. OIDC records for personas not yet encountered
-at the boundary may remain stored until normal expiry; their presence does not
-mean they remain usable. Restoring a backup can resurrect consumed artifacts
-and requires invalidating provider sessions and tokens before serving traffic.
+## Test coverage
 
-## Reliability and privacy
-
-The authentication database stores persona ID, authentication public key,
-absolute expiration, operational expiration-job metadata, and OIDC provider model
-payloads. It never stores BBS credentials, presentations, hidden values, or
-verified-person identifiers. Expired persona records are retained to prevent ID
-and key reuse. Startup never deletes jobs or provider records. Expired provider
-records are ignored; automatic cleanup is not yet implemented because one-use
-and grant reconciliation records must not be removed prematurely.
-
-Admission/login challenges and issuer manual approvals remain ephemeral. An issuer
-or IdP restart invalidates outstanding challenges/approvals; request fresh ones.
-Consumed proofs cannot be replayed after restart because accepted challenges are
-not restored. Provider sessions, grants, tokens, and unconsumed codes persist with
-their original expirations; consumed codes stay consumed. Restoring an older backup
-can resurrect them, so backup restoration requires explicit session/token
-invalidation. Backups include signing keys and bearer-token state and must be
-protected separately from source and logs.
-
-Registration atomically commits the persona and expiration job, but a lost HTTP
-response can leave a committed persona. There is no persona-key-authenticated
-receipt/reconciliation endpoint, so full registration retry idempotency is not
-claimed. Jobs cannot run before their stored expiration date. Processing uses batches of
-100 with per-job backoff from one second up to one minute. HTTP errors, timeouts,
-conflicts, and missing accounts remain retryable. Missing accounts are deliberately
-not marked complete: an OIDC registration already in flight can finish late.
-
-The first exact local email match is durably bound to a GoToSocial account ID
-before submission. Ambiguous, remote, or changed email mappings fail closed.
-After submission, a later poll must confirm suspension. A restart after an
-accepted action therefore reconciles the existing result instead of assuming
-that the action failed. Already-completed jobs are skipped. Run only one worker;
-this prototype does not implement multi-worker leases.
-
-This is **eventual enforcement**, not an exact-time guarantee. Under normal light
-load, the next poll starts the action, which GoToSocial processes asynchronously.
-During downtime, backlog, rate limiting, or API failures, old application tokens
-can remain usable beyond their expiration date. Monitor worker failures, backlog,
-oldest overdue job, queue disk health, and operator-token validity. The current
-CLI emits counts/errors without persona identifiers, but is not a full monitoring
-system. A deployment requiring fail-closed exact deadlines needs native checks or
-an authorization gateway instead.
-
-## Tests and remaining limits
-
-`npm test` covers future-job exclusion, origin separation, persistence, retries,
-late provisioning, asynchronous confirmation, duplicate suppression after
-completion, and mismatched mappings. `npm run test:gotosocial` runs the real
-worker in repeated fresh processes against pinned GoToSocial, proving restart
-recovery and rejection of existing tokens. A fixture-only operator is promoted
-with GoToSocial's supported CLI after ordinary-account assertions finish; the
-worker itself only uses HTTP APIs and never writes GoToSocial's database.
-
-WebSocket/streaming connections and already-executing requests are not tested.
-Neither complete content deletion nor remote erasure is guaranteed. Expiration
-extension, manual account revocation, and persistent user personas are not exposed.
+- **Unit & crash tests (`npm test`):** Verify future-job exclusion, origin
+  isolation, exponential backoff, late account provisioning, crash-after-suspend
+  confirmation, and persona-scoped OIDC revocation.
+- **Real GoToSocial gate (`npm run test:gotosocial`):** Runs repeated fresh worker
+  processes against unmodified GoToSocial v0.22.3, confirming that pre-expiry tokens
+  are rejected after suspension while unexpired personas remain unaffected.

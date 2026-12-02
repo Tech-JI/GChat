@@ -1,134 +1,128 @@
-# Wallet Storage And Backups
+# Wallet Storage, Encryption, Migration, and Backups
 
-## Format And Migration
+GChat wallets store credentials, independent Ed25519 persona keys, and registration
+receipts locally—either as `0600` JSON files via the CLI (`src/wallet-cli.ts`) or
+inside an encrypted IndexedDB vault in the browser (`src/browser-vault.ts`).
 
-New files use a strict envelope with `format: "gchat-wallet"`, `version: 1`,
-`kind` (`credential`, `persona`, `receipt`, or `backup`), and `payload`.
-Credential and persona payloads use the existing version 1 schema; receipt
-versioning is provided by the envelope. Each schema rejects unknown fields.
-Unknown versions, types, encryption parameters, and malformed payloads fail closed.
-Credential signatures and persona key pairs are validated before use; receipts
-must match the key and any recorded requested expiration.
+All BBS secrets and persona private keys stay local to the wallet and user-created
+backups; only zero-knowledge presentations and challenge signatures ever leave the
+wallet.
 
-Historical unversioned and version 1 bare credential/key records and bare receipts
-remain readable. Migration validates them and writes current envelopes to unused
-paths. It never overwrites or deletes originals or invents missing issuer metadata.
+## CLI file envelopes and migration
 
-```sh
-npm run wallet -- migrate --file .local/alice.json --output .local/protected/alice.json --passphrase-file /private/wallet-passphrase
+Current CLI files use a strict version 1 envelope (`z.object(...).strict()`):
+
+```json
+{
+  "format": "gchat-wallet",
+  "version": 1,
+  "kind": "credential | persona | receipt | backup",
+  "payload": { "...": "..." }
+}
 ```
 
-Omit `--passphrase-file` to migrate plaintext to the current plaintext schema.
-A persona migration includes its `.persona.json` receipt when present.
+- **Fail-closed validation:** Unknown versions, kinds, encryption parameters, or
+  extra fields are rejected. Before use, BBS credential signatures and Ed25519
+  public/private key pairs are cryptographically verified, and `.persona.json`
+  receipts must match the persona's public key and requested `expiresAt`.
+- **Legacy migration:** Older unversioned or bare version-1 files remain readable
+  and can be upgraded to current envelopes (optionally adding encryption) without
+  overwriting or deleting the originals:
 
-## Encryption
+  ```sh
+  npm run wallet -- migrate \
+    --file .local/alice.json \
+    --output .local/protected/alice.json \
+    --passphrase-file /private/wallet-passphrase
+  ```
 
-Every wallet command accepts `--passphrase-file PATH`. It unlocks encrypted inputs
-and encrypts new credential, persona-key, and receipt files. Plaintext inputs may
-be used with it, allowing migration or creation from a legacy credential.
-There is no secret command-line argument or environment-variable interface.
-The passphrase file must be an owned regular file without group/other access;
-symlinks are rejected. One terminal LF or CRLF is removed; other whitespace is
-significant. Passphrases must be at least 12 UTF-8 bytes; use a long randomly
-generated passphrase stored separately from wallet data, preferably in a password
-manager or on separately protected media. Do not keep the passphrase alongside
-backups or commit it to source control. File-based input is not a platform keychain.
+  Omit `--passphrase-file` to migrate to an unencrypted version-1 envelope. Migrating
+  a persona automatically migrates its adjacent `.persona.json` receipt if present.
 
-Encrypted files use `format: "gchat-wallet-encrypted"`, version 1, AES-256-GCM,
-a fresh 12-byte nonce, a 16-byte authentication tag, and a fresh 32-byte scrypt
-salt per file. Fixed scrypt parameters are N=32768, r=8, p=1, with a 32-byte key.
-The format/version/algorithm identifiers are authenticated as fixed additional
-data; the complete typed plaintext envelope is encrypted. Unsupported parameters
-are rejected before key derivation. Wrong passphrases and authentication failures
-produce a generic error without disclosing plaintext. Derived key buffers are
-cleared, but JavaScript strings, process memory, swap, and crash dumps cannot be
-reliably erased. Encryption does not protect an unlocked or compromised device.
-Filenames, file sizes, and filesystem timestamps remain visible.
+## Passphrase encryption (`--passphrase-file`)
 
-Without this option, new CLI storage is plaintext. The browser vault is always
-encrypted. Lost passphrases and missing persona keys cannot be recovered. Changing
-a passphrase currently requires a separately protected plaintext migration followed
-by encrypted migration for CLI files; there is no in-place rotation command. Avoid
-this procedure unless the intermediate storage is secure.
+By default, CLI files are stored as plaintext JSON (`0600`), while the browser vault
+is **always** encrypted. Pass `--passphrase-file PATH` to any CLI command to unlock
+encrypted inputs and encrypt newly written credentials, personas, receipts, and
+backups.
 
-## Browser Vault
+| Parameter | Value |
+| --- | --- |
+| Envelope format | `format: "gchat-wallet-encrypted"`, `version: 1` |
+| Cipher | `AES-256-GCM` (fresh 12-byte nonce + 16-byte auth tag per file) |
+| Key derivation | `scrypt` (`N=32768, r=8, p=1`, 32-byte key, fresh 32-byte salt per file) |
+| Authenticated AAD | Fixed format, version, and algorithm identifiers |
 
-`src/browser-vault.ts` is the storage foundation used by the [web wallet](web-wallet.md). It
-stores one strict `gchat-browser-vault` version-1 envelope in IndexedDB. The
-ciphertext contains a full `gchat-wallet-collection` with credentials, hidden
-values, persona keys, receipts, and identifying metadata. It never writes wallet
-records to localStorage, cookies, or caches.
+Passphrase and file-handling rules:
 
-The vault derives an AES-256-GCM key with the same bounded scrypt parameters as the
-CLI format, authenticates the format and algorithm identifiers as additional data,
-and holds only the Web Crypto key in memory. `lock()` and the default five-minute
-inactivity timer clear the unlock state. The vault rejects unsupported versions or
-parameters, wrong passphrases, tampering, malformed records, duplicate records,
-provider artifacts, and consumed approvals/challenges. Credential authenticity is
-checked through the BBS verifier supplied by the wallet application; persona
-Ed25519 key pairs and receipts are checked by the vault.
+- **No CLI flags or env vars for secrets:** Passphrases are read only from an owned
+  regular `0600` file (no symlinks). A single trailing `LF` or `CRLF` is stripped;
+  all other whitespace counts.
+- **Minimum length:** At least **12 UTF-8 bytes**. Use a strong random passphrase
+  kept in a password manager or separate medium—never next to backups or in git.
+- **No recovery or in-place rotation:** Wrong passphrases or tampered ciphertexts
+  fail with a generic error. Lost passphrases cannot be recovered. Rotating a CLI
+  passphrase currently requires migrating to a secure temporary plaintext location
+  and re-migrating with the new passphrase.
+- **Host limits:** Derived key buffers are zeroed after use, but JS strings, swap,
+  crash dumps, filenames, file sizes, and timestamps remain visible to a compromised
+  or unlocked OS.
 
-Related records are committed using a read/write transaction and a revision check.
-A persona key may be stored before registration and later completed only by its
-matching receipt. A stale tab or conflicting update is rejected. Quota and
-transaction errors leave the previously committed collection intact. `merge()`
-validates a complete candidate collection before commit.
+## Browser IndexedDB vault (`src/browser-vault.ts`)
 
-`exportFile()` returns a separately passphrase-encrypted version-1 full-wallet
-collection for standard browser download. `importFile()` validates the entire
-candidate before merging and accepts the CLI's encrypted version-1 record or
-backup envelopes without silently changing their parameters. The export marker
-tracks only that export was attempted, not that a download was saved, copied, or
-restored successfully. The browser application must request persistent storage via
-`BrowserVault.persistence()`, handle denial and quota failure, and use
-`benchmarkKdf()` on supported mobile browsers. Clearing site data or losing a
-browser profile still destroys the local copy; encrypted exports are the recovery
-path. Browser onboarding, file pickers/downloads, worker crypto and popup approval
-are implemented. `exportRecordFile()` produces a CLI-compatible encrypted backup
-for one selected credential or persona without marking the full wallet backed up.
-Top-level redirect fallback remains P2-2 work.
+The [web wallet](web-wallet.md) stores a single `gchat-browser-vault` (version 1)
+encrypted record in IndexedDB containing a `gchat-wallet-collection` of all
+credentials, hidden secrets, persona keys, receipts, and metadata. Nothing is ever
+written to `localStorage`, `sessionStorage`, cookies, or Cache APIs.
 
-## Backup And Restore
+- **Same crypto baseline:** Uses the same `scrypt` (`N=32768, r=8, p=1`) +
+  `AES-256-GCM` parameters and AAD checks as the CLI, holding only the non-exportable
+  Web Crypto `CryptoKey` in memory while unlocked.
+- **Auto-lock:** Calling `lock()`, hiding/closing the tab, or 5 minutes of
+  inactivity clears the in-memory key.
+- **Transactional concurrency:** Updates run inside an IndexedDB read/write
+  transaction with a monotonic revision check so stale tabs cannot clobber newer
+  writes, and quota/transaction errors leave prior data intact. A persona key can be
+  saved before network registration and later completed only by its matching receipt.
+- **Import/export interoperability:**
+  - `exportFile()` creates a passphrase-encrypted full-wallet collection download.
+  - `exportRecordFile()` creates a single-record CLI-compatible encrypted backup
+    (without marking the full wallet as backed up).
+  - `importFile()` validates the entire candidate file before merging and accepts
+    both full-wallet exports and encrypted version-1 CLI backups/records.
+- **Persistence caveats:** The app requests durable storage via
+  `BrowserVault.persistence()` (and provides `benchmarkKdf()` for device testing),
+  but clearing site data or losing a browser profile still wipes IndexedDB—keep
+  external encrypted exports.
 
+## CLI backup, restore, and crash safety
+
+Backups always require `--passphrase-file` and back up one credential or one persona
+(including its adjacent receipt) per file:
 
 ```sh
 npm run wallet -- backup --file .local/protected/alice.json --output /private/backups/alice.json --passphrase-file /private/wallet-passphrase
 npm run wallet -- restore --file /private/backups/alice.json --output .local/restored/alice.json --passphrase-file /private/wallet-passphrase
 ```
 
-Backup and restore require a passphrase file. Back up each credential and each
-persona separately. A persona backup contains its private/public key, audience,
-known issuer and expiration, and matching receipt if available. A credential backup
-contains the BBS credential, hidden values, public issuer key and known issuer.
-Backups are encrypted typed envelopes with an allowlisted payload, not directory
-archives. Provider databases, signing/cookie keys, OIDC sessions, grants, codes,
-access/refresh tokens, approval tokens, and admission/login challenges are not
-accepted. Extra fields and incompatible records are rejected. Keep backups outside
-the wallet listing directory, which intentionally lists only live wallet records.
+Important boundaries:
 
-Restore is local and offline: it makes no issuer, IdP, or GoToSocial requests and
-never restores server/provider state. Consumed approvals and challenges remain
-consumed at their issuing service. Restoring a key is not account reactivation,
-registration reconciliation, revocation reversal, or account recovery. Absolute
-expiration dates are preserved. Expired records remain inspectable but unusable;
-incomplete registrations stay incomplete. Server eligibility checks remain
-authoritative, including revocation not visible to an offline wallet. Never restore
-an old provider database as part of wallet restoration; follow the separate
-[server backup, restore, and retention policy](backup-restore-retention.md).
-
-Files are mode 0600 and newly created directories mode 0700. Writes use a synced
-private temporary file and atomic no-overwrite publication, then sync the parent
-directory. Existing directories must already be private and trusted. A process
-crash can leave a private temporary file; inspect and remove stale `.tmp` files
-only when no wallet process is writing. Key and receipt publication is not a
-multi-file transaction: interruption can leave a key without a receipt. Preserve
-that key, inspect the result, and restore again to a fresh destination if needed.
-Never overwrite a key or assume a failed registration did not reach the server.
-
-Migration retains plaintext originals. After verifying the migrated files and a
-test restore, deliberately retire originals and obsolete backups according to the
-operator's retention policy. Deletion cannot guarantee erasure from SSDs, snapshots,
-or cloud history. Backup copies extend the lifetime of secrets; restrict access and
-retain them only as long as needed. All BBS secrets and persona private keys remain
-local to the wallet and its explicitly selected backups; only proofs and signatures
-leave the wallet during the existing admission and login flows.
+- **Wallet records only:** Backups use an allowlisted schema and reject OIDC
+  databases, server signing/cookie keys, sessions, tokens, issuance approvals, and
+  login challenges. Store backup files outside the live `--directory` used by
+  `wallet list`.
+- **Offline restore:** `restore` makes zero network calls. It preserves original
+  `expiresAt` timestamps and incomplete-registration states; it cannot renew expired
+  personas, reverse server-side suspension, or reconcile missing receipts. Never
+  restore an old server database as part of a wallet restore (see
+  [backup-restore-retention.md](backup-restore-retention.md)).
+- **Atomic file writes:** New directories use `0700` and files use `0600`, written
+  via `fsync`ed `.tmp` files, atomic no-overwrite rename, and parent-directory
+  `fsync`. Because writing a persona key file and its `.persona.json` receipt file
+  spans two files, an interrupted `restore` can leave a key without its receipt—keep
+  the key, inspect with `wallet inspect`, and re-run `restore` to a fresh output
+  path rather than overwriting keys.
+- **Retiring old files:** `migrate` leaves plaintext originals untouched until you
+  verify the encrypted output and test a restore. Remember that `rm` does not
+  guarantee physical erasure on SSDs, copy-on-write filesystems, or cloud sync
+  folders.

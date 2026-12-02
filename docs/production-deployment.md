@@ -1,191 +1,145 @@
-# Production Deployment Boundaries
+# Production Deployment Contract
 
-P1-6 defines a supported deployment contract, not permission to expose this
-research prototype publicly. The [P1-7 restore runbook](backup-restore-retention.md)
-and the P3-7 independent security,
-cryptography and privacy gates remain mandatory. No live public deployment has
-been certified by the repository tests.
+> **Scope warning:** Milestone `P1-6` defines the required deployment topology and
+> configuration boundaries—it is **not** authorization to expose this research
+> prototype publicly. Before any real-user pilot, you must also complete the
+> [backup & restore drills (`P1-7`)](backup-restore-retention.md) and the
+> independent cryptographic, privacy, and security gates (`P3-7` in
+> [development-roadmap.md](development-roadmap.md)).
 
-## Supported Topology
+## Supported single-host topology
 
-Use one trusted Linux host with a TLS edge proxy and private loopback upstreams.
-Only the edge listens publicly. TLS 1.2/1.3, valid certificates, renewal monitoring,
-and HTTPS-only browser traffic are required. Reject HTTP authentication requests;
-do not redirect POST bodies or sensitive query strings to HTTPS. Reject unknown
-SNI/Host values. No CDN, third-party TLS terminator, or shared hosting is reviewed.
+Deploy on a **single trusted Linux host** behind one local TLS 1.2/1.3 edge reverse
+proxy talking to private `127.0.0.1` upstreams. Third-party CDNs, external TLS
+terminators, shared hosting, and multi-node replicas are unsupported.
 
-| Surface | Public origin example | Private listener | Ownership and access |
+| Service | Public HTTPS origin (example) | Loopback upstream | Linux UID & storage access |
 | --- | --- | --- | --- |
-| Issuer | `https://issuer.example.org` | `127.0.0.1:3001` | Dedicated issuer UID, issuer key and approval secret only |
-| IdP/admission/interaction | `https://idp.example.org` | `127.0.0.1:3000` | Authentication UID, IdP keys, client secret and authentication DB |
-| Wallet | `https://wallet.example.net` | `127.0.0.1:3002` | Separate wallet UID, read-only application; no server secrets or DB |
-| Worker | None | No inbound listener | Authentication UID, shared auth DB, dedicated GoToSocial operator token |
-| GoToSocial | `https://social.example.org` | Private GoToSocial listener | Separate UID, separate database/media and private unchanged logs |
-| Elk, if deployed | `https://elk.example.org` | Separate client service | No wallet or IdP secrets, no shared writable application files |
+| **Issuer** | `https://issuer.example.org` | `127.0.0.1:3001` | Dedicated `issuer` UID; owns `ISSUER_KEY_FILE` and `ISSUER_ADMIN_TOKEN_FILE` only. |
+| **IdP & Interaction UI** | `https://idp.example.org` | `127.0.0.1:3000` | Dedicated `auth` UID; owns `IDP_KEYS_FILE`, `GTS_CLIENT_SECRET_FILE`, and `AUTH_DB`. |
+| **Web Wallet** | `https://wallet.example.net` | `127.0.0.1:3002` | Dedicated `wallet` UID; read-only static/bundled app with **no** secrets or DB access. |
+| **Expiration Worker** | *(none — outbound only)* | *(no listener)* | Runs as `auth` UID; shares `AUTH_DB` and reads `GTS_ADMIN_TOKEN_FILE`. |
+| **GoToSocial** | `https://social.example.org` | Private listener | Dedicated `gotosocial` UID; isolated DB, media storage, and private `0600` logs. |
+| **Elk** *(optional)* | `https://elk.example.org` | Private listener | Dedicated `elk` UID; no access to wallet, IdP, or GoToSocial secrets/files. |
 
-Wallet must never be an IdP/Elk URL path. Prefer a separate registrable domain
-for wallet delivery; never share parent-domain cookies. Wallet and IdP origins
-must differ, and the IdP rejects a wallet matching GoToSocial. Operators must
-also verify separation from Elk, whose origin is not configured in this repo.
+Critical isolation rules:
 
-IdP and worker are separate processes but **not isolated database principals**:
-the current SQLite file includes provider bearer state as well as queue tables.
-Use the same dedicated authentication UID and regard worker compromise as IdP
-storage compromise. Do not claim table-level least privilege. Issuer, wallet and
-GoToSocial must not mount this directory. SQLite must be local, not NFS. Run one
-IdP, one issuer and one worker; challenge state and queue leasing do not support
-replicas. Host root and the edge remain trusted across all services.
+- **Separate origins (prefer a separate registrable domain for the wallet):** Never
+  mount the wallet on an IdP or Elk URL path, and never use parent-domain cookies.
+  The IdP enforces `WALLET_ORIGIN !== IDP_ORIGIN` and `WALLET_ORIGIN !== GTS_ORIGIN`;
+  operators must also keep `WALLET_ORIGIN` separate from Elk.
+- **Shared IdP / worker UID:** Because `AUTH_DB` holds both the expiration queue and
+  `oidc-provider` bearer state in one local SQLite file (never put SQLite on NFS),
+  treat worker compromise as equivalent to IdP database compromise. Neither the
+  issuer, wallet, nor GoToSocial may mount that directory.
+- **Single instance per service:** Run exactly one issuer, one IdP, and one worker
+  (in-memory challenges and single-worker queue polling do not support replicas).
 
-## Configuration and Proxy Contract
+## Service configuration & reverse-proxy contract
 
-Use supervised `npm run issuer`, `npm start`, `npm run wallet:web`, and
-`npm run worker`. Keep each service environment separate. Configure:
+Launch services only via the supervised scripts (`npm run issuer`, `npm start`,
+`npm run wallet:web`, `npm run worker`) with isolated per-service environments:
 
-- Issuer: `ISSUER_ORIGIN`, `ISSUER_PORT=3001`, `ISSUER_KEY_FILE`, `ISSUER_ADMIN_TOKEN_FILE`.
-- IdP: `IDP_ORIGIN`, `WALLET_ORIGIN`, `IDP_PORT=3000`, `ISSUER_PUBLIC_KEY`,
-  `IDP_KEYS_FILE`, `AUTH_DB`, `GTS_CLIENT_SECRET_FILE`, and exact HTTPS
-  `GTS_REDIRECT_URI=https://social.example.org/auth/callback`.
-- Wallet: the same `IDP_ORIGIN`/`WALLET_ORIGIN`, `WALLET_PORT=3002`.
-- Worker: the same `AUTH_DB`, `GTS_ORIGIN=https://social.example.org`,
-  `GTS_ADMIN_TOKEN_FILE`, `GTS_EXPIRATION_ACTION=suspend-and-delete`.
+- **Issuer:** `ISSUER_ORIGIN`, `ISSUER_PORT=3001`, `ISSUER_KEY_FILE`,
+  `ISSUER_ADMIN_TOKEN_FILE`, `WALLET_ORIGIN`
+- **IdP:** `IDP_ORIGIN`, `WALLET_ORIGIN`, `IDP_PORT=3000`, `ISSUER_PUBLIC_KEY`,
+  `IDP_KEYS_FILE`, `AUTH_DB`, `GTS_CLIENT_SECRET_FILE`,
+  `GTS_REDIRECT_URI=https://social.example.org/auth/callback`
+- **Wallet:** `WALLET_ORIGIN`, `IDP_ORIGIN`, `ISSUER_ORIGIN`, `ISSUER_PUBLIC_KEY`,
+  `WALLET_PORT=3002`
+- **Worker:** `AUTH_DB`, `GTS_ORIGIN=https://social.example.org`,
+  `GTS_ADMIN_TOKEN_FILE`, `GTS_EXPIRATION_ACTION=suspend-and-delete`
 
-All three HTTP services default to binding `127.0.0.1`. `ISSUER_HOST`, `IDP_HOST`,
-and `WALLET_HOST` are explicit overrides for isolated networks only; public
-upstream binding is unsupported. Public origins and private listening ports are
-independent. Origin URLs reject credentials, paths, queries and fragments.
-Loopback HTTP remains available for tests/demo; it is not production mode.
-`NODE_ENV` does not select deployment security (the diagnostic launcher already
-sets it to production). Every deployed origin must explicitly use HTTPS.
+*(Note: `NODE_ENV` does not toggle HTTPS security—all public origins must explicitly
+use `https://` without URL credentials, paths, queries, or fragments.)*
 
-For each HTTPS upstream, overwrite Host with its configured canonical host,
-overwrite `X-Forwarded-Proto` with exactly `https`, and remove client-supplied
-`Forwarded` and `X-Forwarded-Host`. Never append forwarding headers. The app rejects
-requests violating this contract. IdP enables provider proxy handling only for
-HTTPS origins; Express never trusts forwarded client addresses. Network controls
-must prevent direct upstream access: headers alone cannot authenticate a proxy.
-Do not rewrite paths, cookie Domain/Path, Location, CSP or Origin headers. Preserve
-query parameters for OIDC routing but never log them. No caching of authentication,
-wallet HTML, bundles or API responses. HTTPS responses send HSTS for one year;
-configure equivalent HSTS at the edge for edge-generated responses.
+### Required reverse-proxy rules
 
-The edge must impose an 8 KiB request-body ceiling for these three services,
-4 KiB for interaction POSTs, bounded headers, a 15-second request/header deadline,
-connection/concurrency caps and per-source abuse limits without retained IP labels.
-Application parsers independently cap JSON at 8 KiB and interaction forms at 4 KiB.
-The in-process 120 requests/minute limit is per socket peer: behind this topology
-it is a **shared upstream budget**, not a per-browser limit. Size the pilot to
-that budget; higher throughput requires a separately tested limiter policy.
-GoToSocial media limits are separate and must not inherit these small API limits.
+1. **HTTPS only:** Reject plain HTTP authentication requests outright (never `301`/`302`
+   redirect POST bodies or OAuth query strings from HTTP to HTTPS), reject unknown
+   SNI/`Host` headers, monitor certificate renewal, and send 1-year HSTS headers.
+2. **Canonical forwarding headers:** Overwrite `Host` with the upstream's exact
+   configured host, overwrite `X-Forwarded-Proto: https`, and **strip** client-sent
+   `Forwarded` and `X-Forwarded-Host` headers (never append). Firewall loopback
+   ports from non-proxy access.
+3. **Zero response mutation or caching:** Do not rewrite URL paths, cookie
+   `Domain`/`Path`, `Location`, `Content-Security-Policy`, `Referrer-Policy`, or
+   `Origin` headers. Never cache IdP, issuer, or wallet HTML, JS bundles, or API
+   responses.
+4. **Operator endpoint fencing:** Block `/approve`, `/credential-requests`, and
+   `/credential-decision` on the public issuer edge; expose them only over an
+   authenticated operator network (still requiring the bearer token).
+5. **Request size, timeout & rate limits:** Enforce <= **8 KiB** JSON bodies, <=
+   **4 KiB** interaction form POSTs, bounded header sizes, 15s header/body timeouts,
+   and connection caps at the edge (keep GoToSocial media limits separate). Note
+   that the app's built-in 120 req/min limiter keys on socket peer IP—behind one
+   loopback proxy it acts as a **shared 120 req/min upstream ceiling** unless you
+   configure privacy-safe edge rate limiting.
 
-## Browser Boundary
+## Browser security headers, cookies, and CORS
 
-OIDC long/short cookies are HttpOnly, SameSite=Lax and Secure for HTTPS issuers,
-host-only with provider-managed paths. Do not use Domain cookies or SameSite=None.
-The custom UI stays same-origin with IdP. Wallet completion requires exact IdP
-Origin plus the provider interaction cookie and one-use capability; the HTTPS CLI
-form also requires exact Origin. Consent remains the single preconfigured-client
-automatic grant, not a general consent UI.
+- **Cookies:** IdP cookies are host-only, `HttpOnly`, `SameSite=Lax`, and `Secure`
+  on HTTPS origins (never `SameSite=None` or `Domain=...`).
+- **CORS:** Never credentialed, never wildcard/reflected:
+  - IdP `/wallet-approval` and `/admission/*`: allow `WALLET_ORIGIN` (`POST, OPTIONS`,
+    `Content-Type`).
+  - Issuer `/credential-request`, `/credential-status`, `/credential-issue`: require
+    exact `Origin: WALLET_ORIGIN`.
+  - OIDC endpoints (`/auth`, `/token`, etc.) have **no** CORS enabled.
+- **Cross-origin form POSTs & headers:** Top-level fallback routes (`WALLET_ORIGIN/approval`
+  and `IDP_ORIGIN/wallet-return`) verify exact `Origin` headers and use a same-origin
+  continuation page so `SameSite=Lax` cookies work. Keep `Cross-Origin-Opener-Policy`
+  unset (`unsafe-none`) so popup `window.opener` messaging works, and preserve
+  `Referrer-Policy: strict-origin` on form pages.
+- **Immutable wallet delivery:** Encryption in IndexedDB cannot protect an unlocked
+  vault from malicious JavaScript served by `WALLET_ORIGIN`. Build in an isolated CI
+  environment with `npm ci`, review lockfile diffs, run full checks, and deploy the
+  hashed artifact read-only (never run `npm update` or mount writable `src/` in
+  production).
 
-Only `/wallet-approval` permits the exact configured wallet origin, POST/OPTIONS
-and Content-Type; it never allows credentialed CORS. No wildcard or reflected
-origin. Admission, issuance and OIDC endpoints are not opened for browser wallet
-registration in this milestone. That remains P2-1 work. Server-to-server CLI calls
-are not protected by CORS and retain their protocol authentication requirements.
-Block public `/approve` at the issuer edge; expose it only through an authenticated
-operator network, still requiring the issuer bearer token. No operator browser UI.
+## Filesystem permissions, secrets, and token rotation
 
-The top-level fallback accepts exact IdP-origin form POSTs at wallet `/approval`
-and exact wallet-origin form POSTs at IdP `/wallet-return`; these are navigation
-endpoints, not credentialed CORS APIs. The return page requires an explicit
-same-origin continuation before cookie-bound completion. Capabilities and signatures
-must never enter proxy body capture. See the [version 1 contract](browser-wallet-approval.md).
+- **Permissions:** Directories `0700`, files `0600`, `umask 0077`, stored outside
+  the application source tree. Services fail closed on symlinks, non-regular files,
+  wrong UID ownership, or group/other permissions. Disable core dumps and cross-UID
+  `/proc` inspection (`hidepid`).
+- **Secret files (`*_FILE`):** Under 4 KiB, provisioned via secret manager—never
+  inline env vars + `*_FILE` simultaneously, argv, git, container layers, or logs.
+- **Rotation schedule (at least every 90 days, or immediately on suspected leak):**
+  - *Worker GoToSocial admin token (`admin:read:accounts admin:write:accounts`):*
+    Mint a new user OAuth token on the dedicated non-persona admin account, test
+    privately, atomically replace `GTS_ADMIN_TOKEN_FILE`, restart the worker, verify
+    a test job, then revoke the old token (on suspected compromise, revoke *first*
+    and accept delayed suspension).
+  - *Issuer admin token:* Atomically replace `ISSUER_ADMIN_TOKEN_FILE` and restart
+    the issuer (clears pending approvals).
+  - *GoToSocial OIDC client secret:* Update both IdP and GoToSocial configs during a
+    coordinated restart window (dual-secret overlap is not implemented).
+  - *Issuer BBS & IdP signing keys:* **Never** delete key files to rotate them; key
+    rotation overlap is future `P2-4` work.
 
-Wallet CSP is default-deny with self-only scripts/styles, configured IdP/issuer
-connect-src, no frames or base URL, and form-action limited to the configured IdP.
-IdP interaction form-action also permits the configured wallet and GoToSocial.
-No external scripts, fonts, analytics,
-telemetry, service workers, PWA installation or remote translation. Do not set
-COOP `same-origin`: it breaks the reviewed cross-origin popup opener handoff.
-Keep COOP absent on both popup surfaces; the explicit top-level fallback does not
-need an opener. Form pages use strict-origin referrers to preserve Origin checks
-without exposing paths or queries. Test the actual proxy headers on target browsers.
-Encryption at rest does not protect an unlocked vault from malicious wallet JS.
-Deploy a reviewed immutable application and lockfile using `npm ci`; wallet
-bundling uses local esbuild dependencies, never browser CDN imports. Build/install
-in a separate unprivileged environment, review lockfile and transitive changes,
-run checks and browser acceptance, then promote a hashed release read-only.
-Do not update dependencies or mount writable source at runtime. Respond to wallet
-JS compromise by stopping delivery and notifying users; encryption cannot undo
-key exfiltration. Signing-key rotation/recovery is not implemented here.
+## Logging and pre-exposure checklist
 
-## Files and Operator Secrets
+Follow [sensitive-logging.md](sensitive-logging.md):
 
-Provision private service directories mode 0700, files mode 0600, and umask 0077.
-Use absolute paths outside the application tree. Issuer owns its signing file;
-authentication UID owns IdP signing/cookie keys and SQLite DB/WAL/SHM; wallet owns
-no key files. Existing key and database files fail closed if symlinks, nonregular,
-wrong-owner or group/other-accessible. Parent directories and ancestors must be
-operator-reviewed, not writable by other principals; checks are not protection
-against a hostile same-UID process racing file opens. Do not auto-chmod imported
-state. Fix ownership offline only after inspecting provenance and exposure.
+- Disable reverse-proxy access logs and raw error logs (emit only fixed route
+  categories and aggregate status counts; retain sanitized service diagnostics <= 7
+  days).
+- Isolate **unchanged GoToSocial logs** (which contain OIDC callback codes and
+  `state`) in a `0700` operator-only directory (`0600` files), excluded from backups
+  and telemetry, rotated daily, and deleted within **24 hours**—with written security
+  sign-off accepting this residual risk.
 
-Secrets support `*_FILE` as above; an inline value and file together are rejected.
-Files must be owned private regular files under 4 KiB. Use a secret manager's
-private file delivery, never argv, shell history, source control, image layers,
-shared environment files or logs. Disable core dumps and process inspection by
-unrelated UIDs. Environment-value compatibility remains for the disposable demo.
-Services read secrets at startup, not on every request.
+Before opening external traffic:
 
-Worker token must be a dedicated non-persona administrator's user token with only
-`admin:read:accounts admin:write:accounts`; application tokens do not suffice.
-These scopes still permit broad account administration, not only persona actions.
-Restrict worker egress to GoToSocial HTTPS and never share its token with IdP,
-issuer, wallet, Elk or ordinary users. The shared UID is a documented residual
-risk. Issuer approval tokens and GoToSocial client secret are independent secrets.
-
-Rotate operator tokens at least every 90 days and immediately on suspected
-exposure: issue a replacement through normal GoToSocial OAuth, validate its
-account/scopes privately, atomically replace its private file, restart the worker,
-verify a disposable due job, revoke the previous token, and verify rejection.
-For compromise revoke first and accept delayed expiration while recovering.
-Rotate issuer admin secrets by replacing the file and restarting issuer (pending
-approvals are invalidated). Rotate the OIDC client secret with a coordinated IdP/
-GoToSocial maintenance restart; no dual-secret grace is implemented. Do not rotate
-issuer signing or IdP key files by deletion: key lifecycle remains separate work.
-
-Missing/malformed secret files fail startup with fixed diagnostics. Upstream
-401/403/timeouts retain jobs and retry; they do not count as successful expiration.
-Alert on process exit, repeated `expiration_retry`, overdue backlog and disk health
-using aggregate metrics only. `--once` may exit zero with retryable jobs, so exit
-status alone is not health. During failure existing GoToSocial access can continue;
-there is no exact-deadline fail-closed guarantee. Never delete jobs to clear alerts.
-
-## Logs and Exposure Gate
-
-Follow [sensitive logging](sensitive-logging.md). Disable proxy access logs and
-unsafe error logs before any disk, journal or telemetry sink; fixed categories
-and aggregate status counts only. Application diagnostics retain at most seven
-days. Do not collect browser console/network data, CLI output or environment dumps.
-
-**GoToSocial logs remain unchanged and contain callback authorization codes,
-state and timestamps.** Store their raw output separately, mode 0600 in a 0700
-operator-only directory; rotate daily and delete within 24 hours. No forwarding to
-general telemetry, CI reports or backups. Collector retention does not modify
-emitted content. Require recorded privacy/security acceptance of this exposure;
-TLS, origin isolation and remediated proxy logs do not eliminate it.
-
-Before opening traffic, record the exact proxy/runtime release and configuration,
-origin inventory, filesystem owners, network rules, secret rotation owner and log
-retention owner. Verify from outside that upstreams and issuer approval are
-unreachable; test wrong Host/forwarding headers, HTTP rejection, TLS renewal,
-Secure/HttpOnly/Lax host-only cookies, exact CORS, CSRF, size/time/rate limits and
-popup approval/denial on supported browsers. Run disposable secret canaries through
-success, callback failure, malformed input, upstream outage, restart and startup
-failure; inspect every retained non-GoToSocial sink. Record GoToSocial as an
-explicit exception, never a secret-free result. Repository tests cover helpers and
-local HTTP regressions, not an installed proxy or live TLS certificate lifecycle.
-
-Run `npm run check`, `npm test`, `npm run test:wallet-browser`, and
-`npm run test:gotosocial` before release. Rehearse the P1-7 restore runbook and
-complete P3-7 reviews before public/real-user use. Do not treat deployment configuration as
-cryptographic hardening or a guarantee of anonymity.
+1. Run `npm run check`, `npm test`, `npm run test:wallet-browser`, and
+   `npm run test:gotosocial`.
+2. Verify externally that loopback ports and issuer operator endpoints are
+   unreachable, HTTP is rejected (not redirected), invalid `Host`/forwarding headers
+   are rejected, cookies/CORS/CSP match this contract, and popup + fallback sign-in
+   work on target browsers.
+3. Send disposable secret canaries across success, malformed input, callback error,
+   upstream failure, and restart paths, confirming zero canary leaks in all
+   non-GoToSocial sinks.
+4. Rehearse the [offline backup & restore runbook](backup-restore-retention.md) and
+   complete `P3-7` independent security/cryptography reviews.

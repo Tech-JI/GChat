@@ -1,118 +1,131 @@
 # Web Wallet
 
-The wallet is a standalone application on its own origin. No extension, daemon,
-PWA installation, File System Access API, or server backup account is required.
-Elk remains the planned GoToSocial account client, not the wallet or OIDC UI.
-The existing pinned Elk fixture disables telemetry and PWA features and blocks
-third-party browser requests; public Elk deployment still requires the privacy
-checks in [GoToSocial integration](gotosocial-integration.md#elk-acceptance).
+The GChat web wallet (`src/wallet-server.ts` / `src/wallet-browser.ts`) is a
+standalone browser application served on its own origin. It requires no browser
+extension, local daemon, PWA install, File System Access API, or server-hosted
+backup account.
+
+> **Role separation:** Elk is the ActivityPub client for GoToSocial—never the wallet
+> or the IdP login UI. The wallet runs on a dedicated origin with strict CSP
+> (`script-src 'self'; worker-src 'self'`), no third-party assets, no service
+> workers, and no telemetry.
 
 ## Configuration
 
-Run `npm run wallet:web` with `WALLET_ORIGIN` (default
-`http://127.0.0.1:3002`), `IDP_ORIGIN`, `ISSUER_ORIGIN`, and
-`ISSUER_PUBLIC_KEY`. The key is public, operator-provisioned trust configuration;
-it must match the issuer and admission verifier. Without it the wallet supports
-backup restoration and approval, but credential acquisition and registration are
-disabled. Do not learn a replacement trusted key from a credential import.
+Launch the wallet with `npm run wallet:web` and configure matching origins across
+the services:
 
-Configure the same `WALLET_ORIGIN` on issuer and IdP. Browser issuance endpoints
-require that exact Origin. Admission endpoints permit the exact wallet Origin
-and retain originless CLI access. Neither uses cookies. The operator endpoints
-are not exposed through wallet CORS. Public deployments require distinct HTTPS
-origins and the proxy contract in [production deployment](production-deployment.md).
-The wallet CSP permits only its own scripts/workers/styles and configured service
-connections. There are no third-party assets, telemetry, or service workers.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `WALLET_ORIGIN` | `http://127.0.0.1:3002` | Public origin of the web wallet (must also be set identically on the issuer and IdP). |
+| `IDP_ORIGIN` | `http://127.0.0.1:3000` | GChat IdP origin for persona registration and login handoffs. |
+| `ISSUER_ORIGIN` | `http://127.0.0.1:3001` | GChat credential issuer origin. |
+| `ISSUER_PUBLIC_KEY` | *(empty)* | Trusted 96-byte base64url BBS public key. Required for credential requests, imports, and persona registration; if omitted, only backup restoration and login approval remain enabled. |
 
-## User Workflow
+Security boundaries:
 
-1. Create a vault with a passphrase of at least 12 UTF-8 bytes. Creation probes
-   Web Crypto Ed25519 support before committing storage. The wallet requests
-   persistent storage and reports denial without blocking use.
-2. Request issuer approval. The request reference is not a bearer token. Present
-   it to the operator through the operator's eligibility-verification process.
-   Check approval to see pending, approved, denied, or expired status; approval
-   does not happen automatically. Receive the credential explicitly after approval.
-3. Choose a current credential and an absolute expiration within seven days.
-   Confirm creation. The wallet generates an independent Ed25519 key, commits it
-   encrypted before registration, generates a randomized BBS proof, and validates
-   the returned receipt against the saved key and expiration.
-4. Export the full wallet using a separate backup passphrase. Standard file
-   downloads are the baseline. The export indicator means a file was generated,
-   not that it was safely saved or tested. A single-record export uses the CLI's
-   encrypted backup format and can be restored with `wallet restore`.
-5. To restore, create or unlock a vault and import an encrypted browser collection
-   or CLI backup. The whole candidate collection is validated before commit;
-   conflicts fail closed. Plain credential JSON and version-1 CLI credential
-   envelopes have a separate explicitly confirmed, pinned-key import control.
+- The wallet never learns or replaces `ISSUER_PUBLIC_KEY` from an imported file.
+- Browser issuance endpoints on the issuer require the exact `WALLET_ORIGIN` `Origin`
+  header; IdP admission endpoints allow `WALLET_ORIGIN` via CORS while keeping
+  originless CLI access working. Neither uses cookies.
+- Issuer operator endpoints (`/credential-requests`, `/credential-decision`,
+  `/approve`) are never exposed via CORS to the wallet.
+- Non-loopback deployments require distinct HTTPS origins and the reverse-proxy rules
+  in [production-deployment.md](production-deployment.md).
 
-The wallet lists expired credentials, absolute persona deadlines, unknown issuer
-metadata, incomplete registrations, and unknown GoToSocial account associations.
-It does not infer a GoToSocial account from an IdP receipt. Registration does not
-reveal a shared credential identifier. Existing popup approvals remain explicitly
-confirmed and bound to the selected persona and provider-resolved client.
+## User workflow
 
-## Operator Approval
+1. **Create or unlock vault:** Choose a passphrase of at least 12 UTF-8 bytes. Vault
+   creation checks Web Crypto Ed25519 support up front and requests persistent
+   IndexedDB storage (reporting denial as a warning without blocking use).
+2. **Request a BBS credential:** Click **Request issuer approval** to obtain a
+   short-lived request reference (not a secret bearer token). Share that reference
+   with the operator out of band. Click **Check approval** to view `pending`,
+   `approved`, `denied`, or `expired` status, then explicitly click **Receive
+   credential** once approved.
+3. **Register a persona:** Pick a valid credential and an absolute expiration date
+   within 7 days, then confirm. Inside the Web Worker, the wallet generates a fresh
+   Ed25519 key pair, saves it encrypted in IndexedDB *before* network submission,
+   generates a randomized BBS proof, submits registration to the IdP, and verifies
+   the returned receipt against the saved key and deadline.
+4. **Export encrypted backups:** Export the full wallet using a dedicated backup
+   passphrase (standard browser file download). Single-record exports use the CLI's
+   encrypted backup schema and can be restored via `npm run wallet -- restore`. Note
+   that the UI's export indicator only confirms a file was generated—not that you
+   stored it safely or tested restoring it.
+5. **Restore or import:** Unlock (or create) a vault and import an encrypted full
+   wallet or CLI backup. Every record in the candidate import is validated before
+   commit, and conflicts fail closed. Plaintext credential JSON and version-1 CLI
+   credential envelopes use a separate, explicitly confirmed import control pinned
+   to `ISSUER_PUBLIC_KEY`.
+6. **Approve sign-ins:** During OIDC login, review the IdP-verified client ID,
+   persona ID, and expiration date, then explicitly approve or deny (see
+   [browser-wallet-approval.md](browser-wallet-approval.md)).
 
-The issuer provides the following authenticated operator APIs, using the same
-`ISSUER_ADMIN_TOKEN` / `ISSUER_ADMIN_TOKEN_FILE` as the diagnostic CLI issuance:
+The UI surfaces expired credentials, persona deadlines, incomplete registrations,
+and unknown metadata. Because OIDC receipts do not contain GoToSocial usernames, the
+wallet never guesses or infers a GoToSocial handle.
 
-- `GET /credential-requests`: pending and decided request references, deadlines,
-  and states, never the browser bearer tokens.
-- `POST /credential-decision`: strict JSON `{ "id": "REQUEST_REFERENCE",
-  "state": "approved" }` or `"denied"`. Only pending requests can be decided.
+## Operator approval API
 
-The operator must verify eligibility and match the request reference before
-approving. The wallet never receives an operator token. Operator tools must read
-credentials from private files, not put them into shell history or logs.
-Browser APIs are POST-only `/credential-request`, `/credential-status`, and
-`/credential-issue`. Request capabilities remain in memory and JSON bodies, never
-URLs or persistent wallet records. Requests expire after five minutes, are bounded
-to 1,000 entries, and disappear on issuer restart. Approved issuance is one-use.
-The legacy `/approve` and `/issue` CLI contract is unchanged.
+Operators review and decide browser credential requests using the issuer's bearer
+token (`ISSUER_ADMIN_TOKEN` or `ISSUER_ADMIN_TOKEN_FILE`):
 
-## Crypto And Failure Boundaries
+- **`GET /credential-requests`** — Lists pending and decided request IDs, states,
+  and expiration timestamps (never the browser's private request capability token).
+- **`POST /credential-decision`** — Body: `{"id": "<REQUEST_ID>", "state": "approved" | "denied"}`.
+  Only currently pending requests can be decided.
 
-BBS verification, proof generation, scrypt, vault decryption/encryption and persona
-registration run in a same-origin worker. This preserves UI responsiveness, not
-isolation from malicious same-origin JavaScript. The pinned BBS implementation is
-unchanged: a build adapter supplies only UTF-8 constants and Web Crypto randomness
-for its Node platform calls. Node and browser share protocol byte serialization.
-Scrypt remains `N=32768, r=8, p=1` using `@noble/hashes`; AES-256-GCM formats and
-AAD are unchanged. No algorithm fallback is used.
+Operational rules:
 
-The acceptance baseline is Playwright Chromium 159 (secure context), including
-Web Crypto Ed25519, IndexedDB, workers, standard file inputs and downloads. Other
-engines and physical mobile KDF performance remain P2-3 acceptance work; this is
-not a claim of browser-matrix support. Unsupported crypto fails closed.
+- Verify user eligibility out of band and match `id` to the user's request reference
+  before approving. Never expose the operator bearer token to the wallet, shell
+  history, or logs.
+- Browser wallet endpoints (`POST /credential-request`, `/credential-status`,
+  `/credential-issue`) keep request tokens in memory and JSON POST bodies only—never
+  in URLs or IndexedDB.
+- Requests expire 5 minutes after creation (including time to receive an approved
+  credential), cap at 1,000 active entries, and reset if the issuer restarts.
+  Approved issuance is strictly single-use. The CLI `/approve` + `/issue` endpoints
+  remain separate.
 
-Explicit lock, page exit, and five-minute inactivity drop vault keys; in-flight
-registration cannot commit into a newly unlocked session. Pending keys survive a
-lost registration response, but there is no reconciliation API or retry with the
-same key. Request a new persona only after considering the potentially committed
-old registration. A lost issuance response consumes approval and requires a new
-request. Service failures and restart-invalidated challenges produce sanitized
-recovery states, never response bodies or crypto exceptions.
+## Cryptography and failure boundaries
 
-Site-data deletion, profile loss, and forgotten passphrases cannot be recovered
-without a usable export. Credentials cannot regenerate independent persona keys.
-Restoration never changes absolute expiration or reactivates server accounts.
+- **Worker offload:** BBS proof generation/verification, scrypt (`N=32768, r=8, p=1`
+  via `@noble/hashes`), AES-256-GCM vault crypto, and registration run in a
+  same-origin Web Worker (`src/wallet-worker.ts`). This keeps the UI responsive; it
+  is **not** a sandbox against malicious JavaScript on the wallet origin.
+- **Portable BBS adapter:** The pinned Microsoft BBS implementation runs unmodified
+  in the browser via a minimal esbuild shim (`src/browser-bbs-platform.ts`) that
+  supplies UTF-8 helpers and Web Crypto `getRandomValues`, sharing exact wire
+  serialization (`src/serialization.ts`) with Node.
+- **Browser baseline:** Tested on Playwright Chromium (secure context with Web
+  Crypto Ed25519, IndexedDB, and Web Workers). Unsupported browsers fail closed;
+  Firefox/Safari and physical mobile KDF benchmarks remain tracked under `P2-3`.
+- **Locking & interrupted requests:** Clicking **Lock**, closing/hiding the page, or
+  5 minutes of inactivity clears the in-memory `CryptoKey` so in-flight worker tasks
+  cannot write into a newly unlocked session.
+  - *Lost registration response:* The pre-committed Ed25519 key stays in the vault as
+    an incomplete persona, since the server may have committed it; there is no
+    receipt-reconciliation API yet.
+  - *Lost issuance response:* Consumes the one-use approval; request a fresh
+    credential.
+  - *Data loss:* Clearing site data, losing the browser profile, or forgetting the
+    passphrase permanently destroys local keys unless you have an encrypted backup
+    (BBS credentials cannot regenerate independent Ed25519 persona keys).
 
 ## Verification
 
-`npm run check`, `npm test`, and `npm run test:wallet-browser` cover the application
-and existing foundations. The browser gate uses real issuer/IdP processes for
-operator-approved issuance, two independent registrations (server verification
-of browser BBS proofs and Ed25519 signatures), desktop/375px layouts, encrypted
-export, Node-side validation, CLI-compatible export, and fresh-profile restore.
-Playwright assertions use accessible names and live regions, create the vault
-through keyboard activation, check visible focus and wrong-passphrase recovery,
-and verify lock clears the passphrase before a successful unlock. The IdP
-component test checks semantic regions/status/alert roles and HTML escaping. The
-vault unit suite covers migration, tampering, quota failures, multi-tab conflicts,
-locking, persistence denial, and ensures plaintext secrets/provider fields are
-absent from IndexedDB and exports. Screenshots mask private UI content and are
-removed with fixture directories. Browser coverage remains Chromium-only; it
-does not establish support for other engines, physical mobile KDF performance,
-or assistive-technology combinations. Full GoToSocial/Elk browser acceptance
-remains a separate integration gate.
+Run `npm run check`, `npm test`, and `npm run test:wallet-browser`:
+
+- **Real-service browser suite (`integration/wallet-application.test.ts`,
+  `integration/wallet-browser.test.ts`):** Launches real issuer and IdP processes to
+  verify operator-approved issuance, two independent BBS persona registrations,
+  1280px and 375px layouts, keyboard-only vault creation, visible focus, wrong
+  passphrase recovery, lock/unlock memory clearing, full-wallet and CLI-compatible
+  encrypted exports, and restoration into a fresh browser profile.
+- **Vault & UI unit suites:** Verify IndexedDB schema migration, ciphertext
+  tampering rejection, quota failures, multi-tab revision conflicts, HTML escaping,
+  ARIA live regions/roles, and absence of plaintext secrets or OIDC artifacts in
+  IndexedDB and exports. Temporary screenshots mask sensitive values and are deleted
+  on teardown.

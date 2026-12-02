@@ -1,36 +1,105 @@
-# GChat anonymous admission prototype
+# GChat Anonymous Admission Prototype
 
-A standalone BBS credential issuer, local CLI wallet, anonymous admission verifier,
-and persona-key OIDC provider for ActivityPub software such as GoToSocial.
-See [PLAN.md](PLAN.md) for the architecture and delivery plan, and the
-[prototype baseline](docs/prototype-baseline.md) for verification gates, restart
-and restore safety, and provider-artifact retention.
+A standalone BBS credential issuer, browser and CLI wallets, anonymous admission
+verifier, and persona-key OIDC provider for ActivityPub software such as GoToSocial.
 
-**Research prototype only.** Uses Microsoft's real BBS reference implementation,
-pinned to `e43cce1d7c3174889dde33df9a1d2a6ba135bb52` (draft 14), not mock signatures.
-Do not use real identity documents or expose this demo publicly. Servers default
-to loopback; the [production deployment contract](docs/production-deployment.md)
-defines HTTPS origins, private proxy upstreams and the remaining exposure gates.
-Issuer keys, persona records, OIDC keys, provider state, and
-expiration jobs are durable under `.local/`. Short-lived challenges and pending
-manual issuance approvals intentionally reset on restart.
+See [PLAN.md](PLAN.md) for the protocol and scope, [docs/README.md](docs/README.md)
+for the documentation map, and [docs/prototype-baseline.md](docs/prototype-baseline.md)
+for verification gates and restart behavior.
+
+> **Research prototype only.** Uses Microsoft's real BBS reference implementation
+> pinned to `e43cce1d7c3174889dde33df9a1d2a6ba135bb52` (draft 14, SHAKE-256), not
+> mock signatures, and lacks production security hardening. Do not use real
+> identity documents or expose this demo publicly. Servers default to loopback;
+> [docs/production-deployment.md](docs/production-deployment.md) defines HTTPS
+> origins, proxy boundaries, and remaining exposure gates.
 
 ## Contents
 
-- [Run](#run)
-- [Usable local browser session](#usable-local-browser-session)
-- [Manual verification and wallet](#manual-verification-and-wallet)
-- [Browser approval wallet](#browser-approval-wallet)
-- [GoToSocial configuration](#gotosocial-configuration)
-- [Integration test](#repeat-the-gotosocial-integration-test)
-- [Boundaries and tests](#boundaries-and-tests)
-- [Security and operations documents](#security-and-operations-documents)
+- [Core concepts and architecture](#core-concepts-and-architecture)
+- [Quick start](#quick-start)
+- [CLI wallet and manual login](#cli-wallet-and-manual-login)
+- [Web wallet and browser approval](#web-wallet-and-browser-approval)
+- [Full local browser session (GoToSocial + Elk)](#full-local-browser-session-gotosocial--elk)
+- [GoToSocial OIDC configuration](#gotosocial-oidc-configuration)
+- [Automated verification and integration tests](#automated-verification-and-integration-tests)
+- [Design limits and privacy boundaries](#design-limits-and-privacy-boundaries)
+- [Documentation index](#documentation-index)
 
-## Run
+## Core concepts and architecture
 
-Requires Node.js 22.13+ and npm (Node 24 recommended for the SQLite integration
-inspection). TypeScript 5.6 is pinned for upstream source
-compatibility; the upstream unused Babel import needs its type dependency.
+GChat separates **eligibility verification** from **account authentication** using
+two distinct credentials:
+
+- **BBS eligibility credential:** Proves that an operator approved an eligible user
+  for the current UTC day. It contains no user identifier and is never sent to the
+  identity provider (IdP) or GoToSocial.
+- **Ed25519 persona key:** Identifies a single locally generated temporary persona.
+  The private key stays inside the local CLI wallet file or encrypted browser vault;
+  the IdP stores only the public key, a random persona ID, and an immutable UTC
+  expiration timestamp (up to 7 days).
+
+One daily BBS credential can register multiple unlinkable personas, each mapping to
+an independent GoToSocial account:
+
+```text
+operator --admin token--> issuer --BBS credential + public key--> wallet
+                                                                    |
+       +------------------------------------------------------------+
+       | 1. ZK admission proof + fresh Ed25519 public key (registration)
+       | 2. Ed25519 signature over bound challenge (login)
+       v
+      IdP --OIDC code / signed ID token--> GoToSocial <--> ActivityPub client (Elk)
+                                                ^
+                                                |
+                          expiration worker ----+ (admin API suspend-and-delete)
+```
+
+### How the four flows work
+
+1. **Credential issuance:** The wallet requests a credential from the issuer. An
+   operator verifies eligibility out of band and approves the request (`POST /approve`
+   for CLI tokens, or `GET /credential-requests` + `POST /credential-decision` for
+   browser requests). The issuer signs four BBS messages (`version`, `eligible`,
+   daily UTC `epoch`, and an issuer-generated random `secret`). The issuer never
+   learns which personas later use the credential.
+2. **Persona registration:** The wallet generates a fresh Ed25519 key pair, picks an
+   absolute expiration date within 7 days, requests an IdP registration challenge,
+   and submits both a zero-knowledge BBS presentation (disclosing only `version`,
+   `eligible`, and today's `epoch`) and an Ed25519 proof-of-possession signature.
+   The IdP verifies both, atomically stores `{id, publicKey, expiresAt}` alongside a
+   durable expiration job in SQLite, and returns a registration receipt.
+3. **GoToSocial OIDC login:** GoToSocial redirects the user to the IdP. Every login
+   requires fresh wallet approval—surviving IdP cookies never silently pick a
+   persona (`prompt=none` returns `login_required`). The wallet verifies the
+   requesting OIDC client and signs a bound login challenge with the chosen persona
+   key. `oidc-provider` then issues a standard authorization code and signed ID token
+   with a random `sub` and synthetic `<sub>@personas.invalid` address. Elk talks
+   only to GoToSocial using normal Mastodon-compatible OAuth.
+4. **Persona expiration:** Two separate deadlines apply:
+   - **IdP boundary (exact):** At `now >= expiresAt`, the IdP immediately denies new
+     logins, code exchanges, session reuse, and `UserInfo` lookups, revoking stored
+     OIDC artifacts for that persona.
+   - **GoToSocial boundary (eventual):** Existing GoToSocial OAuth tokens stay active
+     until the separate [expiration worker](docs/expiration-worker.md) polls the
+     durable queue and calls GoToSocial's admin API to suspend (and delete) the
+     account.
+
+### Codebase map
+
+| Area | Key files | Role |
+| --- | --- | --- |
+| **Services & supervision** | `src/issuer-server.ts`, `src/idp-server.ts`, `src/wallet-server.ts`, `src/expiration-worker.ts`, `src/run-service.ts` | Standalone Express/OIDC servers, background worker, and diagnostic log allowlist supervisor (`issuer`, `start`, `wallet:web`, `worker`). |
+| **BBS & protocol** | `src/crypto.ts`, `src/protocol.ts`, `src/serialization.ts` | Pinned Microsoft BBS wrapper, `gchat-v2` challenges, daily epochs, Ed25519 signatures, and canonical byte serialization shared by Node and browser. |
+| **IdP state & expiry** | `src/personas.ts`, `src/durable.ts`, `src/expiration.ts`, `src/server-restore-cli.ts` | Persona registration/login checks, durable BBS/OIDC keys, SQLite `oidc-provider` adapter + expiration queue, and offline backup restore invalidation. |
+| **CLI wallet** | `src/wallet-cli.ts`, `src/wallet.ts`, `src/private-file.ts` | Local issuance, proof generation, challenge signing, scrypt/AES-256-GCM file encryption, migration, backups, and `0600` file safety checks. |
+| **Web wallet & handoff** | `src/browser-vault.ts`, `src/wallet-browser.ts`, `src/wallet-worker.ts`, `src/browser-approval.ts`, `src/wallet-handoff.ts` | Encrypted IndexedDB vault, Web Worker BBS/Ed25519 crypto, and isolated-origin popup / top-level POST login approval. |
+| **UI & HTTP helpers** | `src/interaction-ui.ts`, `src/interaction-browser.js`, `src/http.ts`, `src/diagnostics.ts`, `src/runtime-logging.ts` | Same-origin IdP interaction pages, strict CSP/CORS/Origin helpers, and secret-free event logging. |
+
+## Quick start
+
+Requires **Node.js 22.13+** and npm (Node 24 recommended; TypeScript 5.6 is pinned
+for upstream BBS source compatibility).
 
 ```sh
 npm ci --ignore-scripts --allow-remote=all --cache .local/npm-cache
@@ -39,30 +108,132 @@ npm test
 npm run demo
 ```
 
-The launcher selects available ports starting at 3000/3001. Configuration and
-local-only secrets are written to `.local/demo.json` (mode 0600, gitignored).
-The issuer and IdP run as separate processes. The IdP receives only the issuer's
-public key. Normal restarts reuse issuer keys, IdP keys, client configuration,
-personas, OIDC records, and the authentication database. In-flight challenges and
-manual approval tokens are deliberately invalidated. Use `npm run demo -- --reset`
-for an explicit destructive reset; it removes `.local/`. Set `GTS_REDIRECT_URI`
-before the first launch to change the registered callback.
+`npm run demo` starts the issuer and IdP as separate loopback processes (defaulting
+to ports `3001` and `3000`) and writes local secrets and paths to `.local/demo.json`
+(mode `0600`, gitignored).
 
-## Usable local browser session
+- **Normal restarts** reuse issuer keys, IdP signing/cookie keys, personas, OIDC
+  state, and expiration jobs under `.local/`. Short-lived challenges, wallet
+  handoffs, and pending operator approvals live only in memory and reset on restart.
+- **Destructive reset:** Run `npm run demo -- --reset` to wipe `.local/` and start
+  fresh.
+- **Custom callback:** Set `GTS_REDIRECT_URI` before launching `npm run demo` to
+  register a specific GoToSocial `/auth/callback` URL.
 
-This manual recipe keeps GoToSocial, Elk, GChat, and the browser wallet running
-until you stop them. Unlike `npm run test:gotosocial-elk`, it does not run test
-assertions, expire fixture accounts, or shut the stack down automatically. It
-reuses the pinned download/build helpers, but the manual proxy setup below is
-not itself covered by the automated acceptance test. Use it only on your own
-machine with test identities, not as a public deployment.
+## CLI wallet and manual login
 
-### 1. Prepare dependencies and local HTTPS
+In the prototype, an operator verifies user eligibility outside the system and
+authorizes issuance with the issuer's bearer `adminToken`.
 
-Run all commands from this repository's root. Use Linux x64, Node 24, npm,
-`tar`, OpenSSL, `jq`, Caddy, and `mkcert`. Install Caddy and mkcert using your
-operating system's package manager first. The build needs access to Codeberg,
-GitHub, and the npm registry. The first Elk build can take several minutes.
+> **Secret hygiene:** Disable shell tracing (`set +x`) before handling tokens, and
+> pass approval tokens or challenges via files or stdin (`-`)—never on the command
+> line.
+
+### 1. Issue a credential and register two personas
+
+With `npm run demo` running in another terminal:
+
+```sh
+set +x
+ISSUER=$(jq -r .issuerOrigin .local/demo.json)
+IDP=$(jq -r .idpOrigin .local/demo.json)
+KEY=$(jq -r .issuerKey .local/demo.json)
+
+# Operator approves a one-use token and pipes it to the CLI wallet
+jq -r '"Authorization: Bearer " + .adminToken' .local/demo.json |
+  curl -fsS -X POST "$ISSUER/approve" -H @- |
+  jq -er .token |
+  npm run wallet -- issue \
+    --file .local/credential.json \
+    --issuer "$ISSUER" \
+    --issuer-key "$KEY" \
+    --token-file -
+
+# Register two unlinkable temporary personas (mandatory UTC expiry <= 7 days)
+EXPIRES_AT=$(node -e 'console.log(new Date(Date.now() + 3600000).toISOString())')
+npm run wallet -- create --file .local/alice.json --credential .local/credential.json --idp "$IDP" --expires-at "$EXPIRES_AT"
+npm run wallet -- create --file .local/bob.json --credential .local/credential.json --idp "$IDP" --expires-at "$EXPIRES_AT"
+```
+
+### 2. Inspect, encrypt, and back up local records
+
+```sh
+npm run wallet -- --help
+npm run wallet -- inspect --file .local/credential.json
+npm run wallet -- inspect --file .local/alice.json
+npm run wallet -- list --directory .local/wallet
+```
+
+- `inspect` and `list` display only safe metadata (issuer, audience, persona ID,
+  expiration, file path)—never secret values, signatures, or private keys. Use a
+  dedicated wallet directory for `list` (it scans direct `.json` files, skips
+  `.persona.json` receipt sidecars, and exits nonzero on invalid files).
+- Wallet files are created with mode `0600` and refuse to overwrite existing files;
+  imported files must be owned regular `0600` files (no symlinks).
+- CLI storage is plaintext unless `--passphrase-file PATH` is passed to encrypt new
+  files and backups with scrypt (`N=32768, r=8, p=1`) and AES-256-GCM. See
+  [docs/wallet-storage.md](docs/wallet-storage.md) for migration, encryption, and
+  offline restore details.
+
+### 3. Sign a CLI diagnostic login challenge
+
+If signing in without the web wallet, expand **CLI diagnostics** on the IdP login
+page, enter your persona ID, save the displayed challenge to a `0600` file (or pipe
+it via stdin), and paste the resulting signature into the form:
+
+```sh
+npm run wallet -- sign --file .local/alice.json --challenge-file .local/challenge.txt
+```
+
+## Web wallet and browser approval
+
+The web wallet runs on its own origin (`http://127.0.0.1:3002` by default), isolated
+from both the IdP interaction page and Elk/GoToSocial. It supports:
+
+- Browser-based credential requests (with out-of-band operator approval via
+  `/credential-requests` and `/credential-decision`)
+- Worker-backed BBS proof generation and independent persona registration
+- Encrypted IndexedDB storage (`src/browser-vault.ts`) with scrypt + Web Crypto
+  AES-256-GCM, 5-minute inactivity auto-lock, and multi-tab revision checks
+- Encrypted full-wallet and single-record CLI-compatible imports/exports
+- Explicit OIDC sign-in approval via a popup window (`postMessage`) or same-tab
+  POST fallback (**Continue in this tab**) with zero secrets in URLs
+
+Start the web wallet alongside the demo:
+
+```sh
+IDP_ORIGIN="$(jq -r .idpOrigin .local/demo.json)" \
+  ISSUER_ORIGIN="$(jq -r .issuerOrigin .local/demo.json)" \
+  ISSUER_PUBLIC_KEY="$(jq -r .issuerKey .local/demo.json)" \
+  WALLET_ORIGIN=http://127.0.0.1:3002 npm run wallet:web
+```
+
+See [docs/web-wallet.md](docs/web-wallet.md) for the user and operator workflows
+and [docs/browser-wallet-approval.md](docs/browser-wallet-approval.md) for the
+handoff protocol and security headers.
+
+## Full local browser session (GoToSocial + Elk)
+
+To run GoToSocial, Elk, GChat, and the web wallet interactively on your machine
+until you stop them (rather than running the self-terminating test suite), follow
+the steps below.
+
+> **Local test use only.** Requires Linux x64, Node 24, npm, `tar`, OpenSSL, `jq`,
+> `caddy`, `mkcert`, and a current Chromium-based browser with Web Crypto Ed25519
+> support. Everything runs on loopback on the same host:
+>
+> | Service | Internal listener | Browser-facing URL |
+> | --- | --- | --- |
+> | GChat IdP | `127.0.0.1:3000` (or saved port) | `http://127.0.0.1:3000` |
+> | GChat Issuer | `127.0.0.1:3001` (or saved port) | *(API only)* |
+> | GChat Web Wallet | `127.0.0.1:3002` | `http://127.0.0.1:3002` |
+> | GoToSocial | `127.0.0.1:8080` | `https://127.0.0.1:8443` (via Caddy) |
+> | Elk | `127.0.0.1:5314` | `https://127.0.0.1:8843` (via Caddy) |
+
+### 1. Install pinned binaries and local TLS certificates
+
+From the repository root (first Elk build takes several minutes and needs GitHub,
+Codeberg, and npm access):
 
 ```sh
 npm ci --ignore-scripts --allow-remote=all --cache .local/npm-cache
@@ -74,30 +245,22 @@ mkcert -install
 mkcert -cert-file .local/browser-session/cert.pem -key-file .local/browser-session/key.pem 127.0.0.1 localhost
 ```
 
-`mkcert -install` installs a development CA into your local trust stores and may
-request administrator authorization. Restart your browser afterward. Do not
-share the CA private key or disable TLS verification. Node will be given the CA
-explicitly below. The browser and all services must run on this same machine;
-these loopback addresses do not work from another device or inside containers.
+Restart your browser after `mkcert -install` so it trusts the local development CA.
+Never share the CA private key or disable TLS verification.
 
-Reserve these ports: 3000/3001 for GChat (or its saved ports), 3002 for the
-wallet, 8080 for GoToSocial, 5314 for Elk, and 8443/8843 for their HTTPS proxies.
-The browser-facing GoToSocial address is `https://127.0.0.1:8443`; Elk is
-`https://127.0.0.1:8843`. Keep these addresses stable after creating accounts.
+### 2. Start GChat and the web wallet
 
-### 2. Start GChat and the wallet
+Stop any running demo first (do not pass `--reset`).
 
-In terminal 1, start GChat with the HTTPS GoToSocial callback:
+**Terminal 1 — GChat issuer & IdP:**
 
 ```sh
 GTS_REDIRECT_URI=https://127.0.0.1:8443/auth/callback npm run demo
 ```
 
-Stop an already-running demo before doing this. The explicit callback updates
-saved configuration on restart without deleting existing keys or personas. Do
-not use `--reset`. Wait for `idp_ready` before continuing.
+Wait for `idp_ready`, then launch the wallet.
 
-In terminal 2, start the wallet with the saved IdP and issuer configuration:
+**Terminal 2 — Web wallet:**
 
 ```sh
 IDP_ORIGIN="$(jq -r .idpOrigin .local/demo.json)" \
@@ -106,15 +269,10 @@ IDP_ORIGIN="$(jq -r .idpOrigin .local/demo.json)" \
   WALLET_ORIGIN=http://127.0.0.1:3002 npm run wallet:web
 ```
 
-The demo configures the same wallet origin on the issuer and IdP. Loopback HTTP
-is a browser secure context for this local wallet. Use a current Chromium-based
-browser with Web Crypto Ed25519 support; use the wallet popup or **Continue in
-this tab** when signing in.
-
 ### 3. Configure and start GoToSocial
 
-Generate a private configuration from GChat's saved client secret. This writes
-only the configuration, not the GoToSocial database. Do not print or commit it.
+Generate `.local/browser-session/gotosocial.json` (mode `0600`) from the demo's
+client secret:
 
 ```sh
 node --input-type=module <<'NODE'
@@ -141,7 +299,7 @@ writeFileSync('.local/browser-session/gotosocial.json',
 NODE
 ```
 
-In terminal 3:
+**Terminal 3 — GoToSocial:**
 
 ```sh
 umask 077
@@ -150,16 +308,12 @@ umask 077
   >> .local/browser-session/gotosocial.log 2>&1
 ```
 
-GoToSocial logs are unchanged and may contain sensitive callback data. Keep this
-log private, do not upload it, and remove it within 24 hours after the session.
-Registration is closed for ordinary signup; the configured OIDC flow provisions
-persona accounts, as in the integration fixture.
+> GoToSocial's raw logs include OAuth callback query strings. Keep `gotosocial.log`
+> private and delete it within 24 hours after your session.
 
-### 4. Start Elk and the HTTPS proxies
+### 4. Start Elk and Caddy HTTPS proxies
 
-In terminal 4, launch the built Elk server. The in-memory app registry is the
-same local-only setting used for the pinned build; it is not durable application
-registration storage for a deployment.
+**Terminal 4 — Elk:**
 
 ```sh
 umask 077
@@ -170,9 +324,7 @@ NODE_EXTRA_CA_CERTS="$(mkcert -CAROOT)/rootCA.pem" \
   >> .local/browser-session/elk.log 2>&1
 ```
 
-Create `.local/browser-session/Caddyfile` with the following contents. Paths are
-relative to the repository root, so start Caddy from that directory. Access
-logging is intentionally not enabled.
+Write `.local/browser-session/Caddyfile` (access logging intentionally omitted):
 
 ```caddyfile
 {
@@ -191,233 +343,60 @@ https://127.0.0.1:8843 {
 }
 ```
 
-In terminal 5:
+**Terminal 5 — Caddy:**
 
 ```sh
 caddy run --config .local/browser-session/Caddyfile --adapter caddyfile
 ```
 
-Check that `https://127.0.0.1:8443/api/v1/instance` and
-`https://127.0.0.1:8843` open without certificate warnings. Resolve trust errors
-before signing in; do not bypass them. If a port is occupied, stop the conflicting
-service or consistently update the listeners, proxies, and callback. Changing
-GoToSocial's host after creating its database is not a routine port change.
+Verify that both `https://127.0.0.1:8443/api/v1/instance` and `https://127.0.0.1:8843`
+load in your browser without TLS warnings before signing in.
 
-### 5. Create a browser persona and sign in
+### 5. Issue a browser credential, create a persona, and sign in
 
-After the wallet server is running, open `http://127.0.0.1:3002`. Create a vault
-with a strong passphrase of at least 12 bytes and keep it separate from your
-backups. The wallet stores its encrypted vault in this browser profile; clearing
-site data or losing the passphrase can make its keys unrecoverable.
+1. Open `http://127.0.0.1:3002` and create a wallet vault with a strong passphrase
+   (12+ UTF-8 bytes).
+2. Click **Request issuer approval** and note the displayed request reference.
+3. In another terminal, list pending requests and approve yours using the operator
+   API (requests expire after 5 minutes):
 
-Request a credential from the wallet. The request reference is not a bearer
-token. An operator must verify eligibility and approve or deny the request using
-the issuer's operator API; the wallet never receives the operator token. There
-is no operator UI. In another terminal, run the following from the repository
-root while GChat is running. Disable shell tracing before handling secrets and
-list the requests:
+   ```sh
+   set +x
+   ISSUER=$(jq -r .issuerOrigin .local/demo.json)
+   jq -r '"Authorization: Bearer " + .adminToken' .local/demo.json |
+     curl -fsS "$ISSUER/credential-requests" -H @- | jq .
 
-```sh
-set +x
-ISSUER=$(jq -r .issuerOrigin .local/demo.json)
-jq -r '"Authorization: Bearer " + .adminToken' .local/demo.json |
-  curl -fsS "$ISSUER/credential-requests" -H @- |
-  jq .
-```
+   REQUEST_ID='paste-the-wallet-request-reference-here'
+   DECISION=approved  # or denied
+   jq -r '"Authorization: Bearer " + .adminToken' .local/demo.json |
+     curl -fsS -X POST "$ISSUER/credential-decision" \
+       -H @- -H 'Content-Type: application/json' \
+       --data "$(jq -nc --arg id "$REQUEST_ID" --arg state "$DECISION" '{id: $id, state: $state}')"
+   ```
 
-Match the returned `id` to the request reference displayed in the browser wallet.
-Verify eligibility outside this system before approving, then set the request ID
-and decision:
+4. In the wallet, click **Check approval**, then **Receive credential**.
+5. Pick an expiration within 7 days, create a persona, and export an encrypted
+   full-wallet backup (with a separate backup passphrase).
+6. Open `https://127.0.0.1:8843` (Elk), click Sign In, enter `127.0.0.1:8443` as
+   the server, choose **Local personas** on GoToSocial, click **Open wallet** (or
+   **Continue in this tab**), unlock your vault, approve the persona, and finish
+   GoToSocial username selection and OAuth consent.
 
-```sh
-REQUEST_ID='paste-the-wallet-request-reference-here'
-DECISION=approved  # Set to denied to reject the request.
-jq -r '"Authorization: Bearer " + .adminToken' .local/demo.json |
-  curl -fsS -X POST "$ISSUER/credential-decision" \
-    -H @- \
-    -H 'Content-Type: application/json' \
-    --data "$(jq -nc \
-      --arg id "$REQUEST_ID" \
-      --arg state "$DECISION" \
-      '{id: $id, state: $state}')"
-```
+**Stopping & restarting:** Stop services with `Ctrl+C` and restart via steps 2–4
+(keep GoToSocial's host/ports unchanged once its DB exists). Note that this manual
+session does **not** start the [expiration worker](docs/expiration-worker.md), so
+expired personas will be blocked at the IdP while existing Elk/GoToSocial tokens
+remain active until a worker runs.
 
-The response is `{"state":"approved"}` or `{"state":"denied"}`. Return to the
-wallet, check the request status, then explicitly receive the approved
-credential. Requests expire five minutes after creation, including the time to
-receive an approved credential. Restarting GChat also invalidates outstanding
-requests. Create a new wallet request if the previous one expired or was denied.
-The `/approve` endpoint in the CLI recipe below does not approve browser-wallet
-requests.
+## GoToSocial OIDC configuration
 
-Choose the received credential, set a future persona expiration within seven
-days, and confirm registration with the IdP.
-
-Export an encrypted full-wallet backup using a separate backup passphrase. Keep
-the export and passphrase safe, and verify the downloaded file is present. The
-wallet's export status only confirms that a file was generated, not that it was
-saved successfully. You can later import this backup into a restored browser
-vault.
-
-1. Open **https://127.0.0.1:8843** and choose Elk's sign-in action.
-2. Enter **127.0.0.1:8443** as the server, not the Elk or IdP address.
-3. On GoToSocial, choose **Local personas** if asked for a login method.
-4. On the GChat IdP page, choose **Open wallet** and unlock the vault.
-5. Select the persona, check its expiration, and explicitly approve. Complete
-   GoToSocial's username provisioning and OAuth consent when prompted.
-6. After returning to Elk, open the home timeline and compose a test post. A new
-   local instance has no followed accounts, so an initially empty timeline is normal.
-
-### Stop, restart, and limitations
-
-Stop each foreground service with Ctrl+C. Restart using steps 2 through 4; the
-install/build and certificate setup need not be repeated, and the existing
-GoToSocial configuration can be reused while origins and secrets are unchanged.
-GChat keys, personas, and GoToSocial data remain under `.local/`; the browser
-vault remains in that browser profile. Restarting Elk loses its in-memory app
-registry, so start a new sign-in if a pending login fails. Restarting GChat
-invalidates pending challenges and approvals. Do not delete `.local/`, rerun
-`demo --reset`, or clear browser storage to troubleshoot a login.
-
-All personas still expire within seven days. This recipe does **not** start the
-[expiration worker](docs/expiration-worker.md): after persona expiry, new IdP
-logins fail, but existing GoToSocial/Elk tokens may remain usable. The optional
-worker requires a dedicated operator token and explicit acknowledgment that
-suspension also triggers deletion. This loopback setup is not intended for
-federation or public exposure. Elk's callback can contain an OAuth token; keep
-browser history and local diagnostics private and do not enable proxy access logs.
-
-## Manual verification and wallet
-
-The manual approval endpoint is the prototype verification method. An operator
-must verify eligibility outside this system before approving. Possession of the
-admin token authorizes approvals; this is not a third-party identity integration.
-The following commands require `jq` and use the demo configuration. Disable shell
-tracing (`set +x`) before handling secrets. Approval tokens are piped to the wallet,
-never supplied as command arguments:
-
-```sh
-set +x
-ISSUER=$(jq -r .issuerOrigin .local/demo.json)
-IDP=$(jq -r .idpOrigin .local/demo.json)
-KEY=$(jq -r .issuerKey .local/demo.json)
-jq -r '"Authorization: Bearer " + .adminToken' .local/demo.json |
-  curl -fsS -X POST "$ISSUER/approve" -H @- |
-  jq -er .token |
-  npm run wallet -- issue --file .local/credential.json --issuer "$ISSUER" --issuer-key "$KEY" --token-file -
-EXPIRES_AT=$(node -e 'console.log(new Date(Date.now() + 3600000).toISOString())')
-npm run wallet -- create --file .local/alice.json --credential .local/credential.json --idp "$IDP" --expires-at "$EXPIRES_AT"
-npm run wallet -- create --file .local/bob.json --credential .local/credential.json --idp "$IDP" --expires-at "$EXPIRES_AT"
-```
-
-Each create command prints a distinct persona ID. For command help and safe local
-metadata inspection:
-
-```sh
-npm run wallet -- --help
-npm run wallet -- inspect --file .local/credential.json
-npm run wallet -- inspect --file .local/alice.json
-npm run wallet -- list --directory .local/wallet
-```
-
-Use a dedicated wallet directory for listing: it scans direct `.json` children,
-excludes receipt sidecars, and reports invalid entries with a nonzero exit status.
-Inspection shows issuer, audience, expiration, persona ID where applicable, and
-absolute storage paths, never credential secrets, signatures, or private keys.
-Expired records remain inspectable but cannot be used for admission or login.
-Legacy unversioned files are validated and remain readable; their issuer metadata
-is reported as unknown. New files use typed version 1 storage envelopes; unknown
-versions fail closed. See [wallet storage and backups](docs/wallet-storage.md) for
-schemas, migration, encryption, and restore procedures.
-
-The wallet stores independent
-Ed25519 keys and receipts with mode 0600 and refuses overwrites. Imported files
-must be owned regular files with no group/other permissions; symlinks are rejected.
-Use `chmod 600 PATH` for an intentionally imported file after checking ownership.
-Malformed credentials, keys, receipts, and challenges fail closed without dumping
-input values or stack traces. Storage is plaintext by default for the CLI; use
-`--passphrase-file PATH` to unlock encrypted inputs and encrypt new CLI files with
-scrypt and AES-256-GCM. The browser vault below is always encrypted. `migrate`,
-`backup`, and `restore` write to unused paths; backups exclude provider state and
-one-use artifacts. Protect the local device and keep passphrases separate from
-backups. The CLI generates
-BBS proofs locally; credentials and hidden values are never sent to the IdP.
-Admission challenges bind audience, nonce, challenge expiry, action, key, and the
-absolute account expiration date.
-
-### Browser approval wallet
-
-The dedicated-origin [web wallet](docs/web-wallet.md) supports browser credential
-issuance with operator approval, independent persona registration, encrypted
-imports/exports and restoration. Configure `ISSUER_ORIGIN` and the trusted
-`ISSUER_PUBLIC_KEY` to enable credential acquisition and registration. The IdP
-also offers **Open wallet** for isolated-origin browser approval. Run
-`npm run wallet:web` to serve the wallet at `http://127.0.0.1:3002`. Import a
-CLI-encrypted persona backup containing its receipt, then explicitly approve the
-selected persona and expiration. See [browser wallet approval](docs/browser-wallet-approval.md)
-for setup, the handoff contract, security boundaries, and verification limits.
-CLI copy/paste signing remains available under **CLI diagnostics**.
-
-### Browser vault foundation
-
-`src/browser-vault.ts` provides the storage layer for the dedicated wallet
-origin. It creates an IndexedDB database containing one encrypted version-1 vault
-envelope. The envelope uses scrypt N=32768, r=8, p=1 and Web Crypto AES-256-GCM;
-all credentials, hidden values, persona private keys, receipts, and identifying
-metadata are inside the authenticated ciphertext. The passphrase and derived
-`CryptoKey` are held only in memory, with explicit `lock()` and a five-minute
-inactivity timeout by default. The browser never uses localStorage, cookies, or
-caches for wallet records.
-
-Vault updates use an IndexedDB read/write transaction with a revision check, so a
-stale tab cannot overwrite a newer tab. Persona keys can be committed without a
-receipt before registration; a matching receipt may complete that pending record,
-while conflicting changes are rejected. Import validation occurs before commit,
-including CLI version-1 encrypted envelopes, BBS credential verification supplied
-by the caller, Ed25519 key-pair validation, receipt matching, duplicate detection,
-and rejection of provider or consumed-artifact records. `exportFile()` produces a
-separately passphrase-encrypted version-1 full-wallet collection; its change marker
-only records an export operation, not that a download was saved or tested.
-
-The foundation exposes `BrowserVault.persistence()` for the browser persistence
-request and `benchmarkKdf()` for device-specific measurement. Persistence denial,
-profile clearing, quota exhaustion, lost passphrases, and lost browser profiles
-remain destructive conditions. The web wallet integrates onboarding, unlock/lock,
-encrypted import/export, credential management, and worker-based registration.
-Cross-browser/mobile-device acceptance remains P2-3 work. The P2-2 browser contract
-includes a top-level POST fallback via **Continue in this tab** when popups are
-blocked or unsuitable.
-
-All accounts are temporary for now. `--expires-at` is required: supply a UTC ISO
-timestamp such as `2027-01-01T12:00:00.000Z`, in the future and within seven days
-(the existing prototype maximum). There is no persistent mode or manual account
-revocation endpoint. Persistent accounts and manual revocation are future work.
-
-The API requires `personaExpiresAt` as Unix milliseconds on registration. Protocol
-`gchat-v2` binds this timestamp into both proofs; old lifetime-based challenges
-are incompatible. The stored receipt's `expiresAt` is exactly the requested date,
-not a duration recalculated at registration. Login and claim retrieval fail at or
-after that instant, including a login challenge issued before expiration.
-The wallet displays the date and refuses to sign expired-persona login requests.
-
-IdP login expires immediately. Existing GoToSocial access is expired by the
-optional [external worker](docs/expiration-worker.md), which must be configured
-and running. It uses a durable queue and GoToSocial's admin suspension API, without
-a GoToSocial patch. **Suspension also invokes account deletion**, so running the
-worker requires explicit `suspend-and-delete` acknowledgment. API tests confirm
-that old tokens cannot authenticate or post after suspension. Enforcement is
-eventual: downtime, retries, and GoToSocial processing can delay it past the date.
-Without the worker, existing application tokens remain usable. Account expiry is
-distinct from the credential's daily admission epoch.
-
-## GoToSocial configuration
-
-On a local GoToSocial deployment reachable by the same browser and host:
+For a local host-based GoToSocial v0.22.3 instance (not inside an isolated container
+network where `127.0.0.1` points to the container):
 
 ```yaml
 oidc-enabled: true
 oidc-idp-name: "Local persona prototype"
-oidc-issuer: "http://127.0.0.1:3000" # use idpOrigin from demo.json
+oidc-issuer: "http://127.0.0.1:3000" # idpOrigin from .local/demo.json
 oidc-client-id: "gotosocial"
 oidc-client-secret: "REPLACE_WITH_clientSecret_FROM_demo.json"
 oidc-scopes: ["openid", "email", "profile"]
@@ -425,131 +404,64 @@ oidc-skip-verification: false
 oidc-link-existing: false
 ```
 
-Register the exact GoToSocial `/auth/callback` URL using `GTS_REDIRECT_URI` when
-starting the demo. Loopback inside a container refers to that container, so the
-current demo assumes both services run on the host; it is not a Docker deployment.
+Key integration details (full findings in [docs/gotosocial-integration.md](docs/gotosocial-integration.md)):
 
-Start normal GoToSocial login. At the persona IdP, enter the persona ID. Sign the
-base64url challenge displayed on the next screen using the local wallet:
+- **ID token claims:** GoToSocial reads `email` from the signed ID token rather than
+  `UserInfo`, so the IdP sets `conformIdTokenClaims: false` while keeping full token
+  signature, audience, state, and nonce validation enabled.
+- **Synthetic `.invalid` emails:** Each persona receives `<sub>@personas.invalid`
+  with `email_verified: false`. Unmodified GoToSocial v0.22.3 treats OIDC-provisioned
+  emails as confirmed (`confirmed_at` set) without SMTP or mailbox confirmation.
+  Email notifications and password resets cannot be delivered to these addresses.
+- **Single-client consent:** The IdP automatically grants `openid email profile`
+  only to its single preconfigured `gotosocial` client.
 
-Save the displayed challenge in a private file (mode 0600), using an editor rather
-than pasting it into a shell command. JSON challenge files are also accepted.
+## Automated verification and integration tests
 
-```sh
-npm run wallet -- sign --file .local/alice.json --challenge-file .local/challenge.txt
-```
+| Command | What it verifies |
+| --- | --- |
+| `npm run check` | TypeScript strict type-checking across `src/`, `test/`, and `integration/`. |
+| `npm test` | Real BBS crypto negative tests, durable keys/personas, SQLite contention/crashes, offline server restore, secret-free logging allowlists, and deterministic OIDC expiry/restart HTTP matrices. |
+| `npm run test:wallet-browser` | Playwright Chromium tests for the bundled web wallet, IndexedDB vault, popup and cross-site top-level POST approvals, keyboard accessibility, and 375px/1280px layouts. |
+| `npm run test:gotosocial` | Downloads & SHA-256-verifies GoToSocial v0.22.3 (Linux x64), provisions two personas from one credential, verifies repeat logins, posts via OAuth, inspects SQLite read-only, restarts services, and verifies eventual worker suspension + token rejection. |
+| `npm run test:gotosocial-browser` | Runs the real GoToSocial integration fixture driven through Playwright Chromium and the GChat web wallet UI (~2 minutes). |
+| `npm run test:gotosocial-elk` | Builds pinned Elk v0.15.0 (`fe58a2b5...`) over local HTTPS proxies and verifies end-to-end Mastodon OAuth sign-in, timelines, posting, and post-expiry token rejection. |
 
-Alternatively, pipe the challenge from a trusted local source using
-`--challenge-file -`. `--token` and `--challenge` argument inputs are deliberately
-unsupported. Do not enable shell tracing, session recording, or output logging
-while handling approvals or signatures. Signing intentionally prints the signature
-for the login form; this is sensitive, short-lived authentication material.
+> **Artifact cleanup:** Integration runs write `.local/gts-integration-*` directories
+> containing client secrets and raw GoToSocial OAuth callback logs. Keep them private
+> and delete completed runs within 24 hours per
+> [docs/sensitive-logging.md](docs/sensitive-logging.md). Never collect wallet CLI
+> stdout or upload raw failing test logs to shared CI.
 
-Paste the signature into the login form. The wallet validates audience, key,
-persona, action, and expiry. The server binds the signature to the OIDC interaction
-cookie. Every new IdP authorization request requires fresh persona approval,
-even when the browser retains an authenticated IdP session after application
-logout. Silent authorization (`prompt=none`) returns `login_required`; session
-cookies do not select a persona for a new sign-in. The IdP automatically grants its single preconfigured GoToSocial client
-only `openid email profile`; it is not a general multi-client consent service.
-GoToSocial chooses its own account username and retains its normal client OAuth
-and ActivityPub behavior. ID tokens are signed by `oidc-provider`. Profile/email
-claims are included in ID tokens because GoToSocial does not fetch them from
-UserInfo during login; signature and other token validation remain enabled.
+## Design limits and privacy boundaries
 
-Each persona has an independent random subject and synthetic
-`<subject>@personas.invalid` email, explicitly unverified. These addresses are
-non-deliverable, not real mailboxes. **Provisioning and repeat login have been
-validated against unmodified GoToSocial v0.22.3**, with ordinary OAuth posting and
-retrieval for two personas created from one credential. GoToSocial internally
-marks OIDC emails as confirmed even though our signed claim says
-`email_verified: false`. No mailbox confirmation was required and no SMTP server
-was configured. Notification delivery and password recovery via these addresses
-are not supported. Automatic suspension and old-token rejection are tested;
-complete deletion, existing streams, and remote federation are not.
-See [the integration report](docs/gotosocial-integration.md) for privacy findings.
-Do not disable token validation to work around provisioning problems.
+- **Temporary personas only:** Every persona requires a fixed UTC expiration within
+  7 days (`gchat-v2` binds `personaExpiresAt` into both registration proofs).
+  Persistent personas, expiry extension, manual revocation, key rotation, credential
+  renewal, private credential revocation, and anonymous per-person quotas are not
+  implemented.
+- **No key or receipt recovery:** Lost wallet passphrases or persona private keys
+  cannot be recovered. A credential expires at the next UTC day boundary (gating new
+  admissions only) and is transferable if copied. If a network drop loses the HTTP
+  response after `POST /admission/register` commits on the server, the wallet keeps
+  the pending private key (marked incomplete in `inspect`/`list`), and there is no
+  receipt-reconciliation endpoint yet.
+- **Backup restore != restart:** Restoring an older server SQLite backup can replay
+  consumed authorization codes or revoked sessions unless cleaned offline first with
+  `npm run server:restore -- --offline-staging /private/staging/auth.db` under the
+  [backup & restore runbook](docs/backup-restore-retention.md).
+- **Network and metadata correlation:** Cryptographic unlinkability between BBS
+  proofs does **not** hide IP addresses, browser cookies, timing, writing style,
+  media metadata, or shared browser profiles. Unmodified GoToSocial v0.22.3 logs OIDC
+  callback codes/state at `info` level, and Elk v0.15.0 passes its OAuth token on
+  its local `/signin/callback` query string.
 
-## Repeat the GoToSocial integration test
+## Documentation index
 
-```sh
-npm run test:gotosocial
-```
+Start with [docs/README.md](docs/README.md) for a guided overview of all design,
+wallet, testing, and operations documents:
 
-On Linux x64 this downloads the pinned v0.22.3 release archive, verifies a committed
-SHA-256, and extracts it into `.local/`. It launches an isolated issuer, IdP, and
-GoToSocial on available loopback ports, creates two personas, provisions accounts,
-reauthenticates with fresh cookie jars, and publishes/retrieves posts through
-GoToSocial's OAuth API. It reads GoToSocial's SQLite database without modifying it
-to check account mappings and absence of credential material. It then promotes a
-fixture operator using GoToSocial's CLI and tests the expiration worker against
-an existing token, including fresh worker processes to verify durable recovery.
-All test-owned services are stopped afterward; an existing demo is not touched.
-
-Each run prints its `.local/gts-integration-*` directory containing `report.json`,
-logs, configuration, and the isolated database. These are sensitive test artifacts:
-configuration contains client secrets and info logs include OAuth callback codes
-and state. Keep them private and delete completed runs within 24 hours. See the
-[sensitive logging policy](docs/sensitive-logging.md) for retention, deployment
-checks, and the explicit unchanged-GoToSocial exception. The standard service
-scripts supervise output through a fixed-event allowlist; raw dependency errors
-are not a supported diagnostic interface. Do not collect wallet CLI stdout or
-upload raw failing test output.
-The integration test uses closed ordinary registration, OIDC verification enabled,
-email linking disabled, and an explicit loopback HTTP-client allowlist. This is a
-local fixture, not a public deployment configuration.
-
-## Boundaries and tests
-
-- `src/crypto.ts`: fixed four-message BBS schema, one hidden random value; only
-  schema version, eligibility, and current daily epoch are disclosed.
-- `src/issuer-server.ts`: admin-authenticated, five-minute one-use manual approvals.
-- `src/personas.ts`: bounded challenge storage over durable persona records, key possession,
-  independent persona identities, and absolute lifetime enforcement; no credential/person index.
-- `src/durable.ts`: versioned, fail-closed issuer and IdP key stores.
-- `src/idp-server.ts`: OIDC via an established provider library, not custom JWT/OAuth.
-- `src/wallet-cli.ts`: local issuance, proof creation, independent keys, login signing.
-- `src/expiration.ts`: durable expiration queue and GoToSocial API adapter.
-- `src/expiration-worker.ts`: external scheduled suspension worker with retries.
-- `test/`: real crypto negative tests and full HTTP/OIDC authorization-code flow,
-  including ID-token signature/claims, userinfo, and code replay rejection.
-
-Credentials expire at the next UTC day boundary; this gates new admission only.
-They are transferable if copied. Renewal, recovery, key rotation, private credential
-revocation, and anonymous quotas are not implemented. Persona and OIDC state are
-minimal durable prototype state, not persistent user accounts. Lost persona keys
-cannot be recovered. Existing in-flight challenges and operator approvals are
-intentionally invalid after restart. Registration commits the persona and its
-expiration job atomically, but a lost HTTP response can still leave a committed
-persona; no retry/reconciliation receipt is implemented. The wallet retains the
-private key before submitting registration and reports an unknown outcome if the
-response or receipt save fails. `inspect`/`list` mark keys without receipts as
-incomplete. Keep these keys; do not overwrite them or assume a retry can recover
-the account. Lost keys cannot be recovered, and a retained key alone does not
-recover a missing receipt. Database backups contain
-bearer-token/provider state; recovery sets also contain private keys. Follow the
-[server backup, restore, and retention policy](docs/backup-restore-retention.md)
-for encrypted capture, offline provider invalidation and worker reconciliation.
-`npm run server:restore -- --offline-staging /private/staging/auth.db` prepares an
-isolated restored authentication DB; it does not revoke GoToSocial tokens or
-replace the runbook's closed-traffic acceptance gates.
-
-Neither cryptographic unlinkability nor separate services hide IP addresses,
-browser cookies, timing, writing style, media metadata, or a shared device.
-The admission service must not add analytics, credential hashes, or a shared
-wallet identifier. This local demo does not offer traffic-analysis resistance.
-
-## Security and operations documents
-
-- [Wallet storage, encryption, migration, and backups](docs/wallet-storage.md)
-- [Browser wallet approval flow](docs/browser-wallet-approval.md)
-- [GoToSocial integration findings](docs/gotosocial-integration.md)
-- [Expiration worker](docs/expiration-worker.md)
-- [Backup, restore, and retention](docs/backup-restore-retention.md)
-- [Sensitive logging policy](docs/sensitive-logging.md)
-- [Production deployment contract](docs/production-deployment.md)
-- [Development roadmap](docs/development-roadmap.md)
-
-Production requires the gates in PLAN.md, including hardened cryptography,
-transactional persistence, origin/TLS deployment review, privacy-preserving
-operations, recovery, and monitored expiration-worker deployment.
+- **Architecture & roadmap:** [PLAN.md](PLAN.md) · [docs/development-roadmap.md](docs/development-roadmap.md) · [docs/prototype-baseline.md](docs/prototype-baseline.md)
+- **Wallets & browser UX:** [docs/web-wallet.md](docs/web-wallet.md) · [docs/browser-wallet-approval.md](docs/browser-wallet-approval.md) · [docs/wallet-storage.md](docs/wallet-storage.md)
+- **Lifecycle, reliability & GoToSocial:** [docs/gotosocial-integration.md](docs/gotosocial-integration.md) · [docs/expiration-worker.md](docs/expiration-worker.md) · [docs/oidc-expiry-boundary-plan.md](docs/oidc-expiry-boundary-plan.md) · [docs/durable-authentication-plan.md](docs/durable-authentication-plan.md) · [docs/failure-concurrency-boundaries.md](docs/failure-concurrency-boundaries.md)
+- **Security & operations:** [docs/production-deployment.md](docs/production-deployment.md) · [docs/backup-restore-retention.md](docs/backup-restore-retention.md) · [docs/sensitive-logging.md](docs/sensitive-logging.md)

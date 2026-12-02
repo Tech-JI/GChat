@@ -1,9 +1,13 @@
-# Prototype baseline
+# Prototype Baseline
+
+This document summarizes how to verify the prototype, how its two expiration
+deadlines work, and what happens across service restarts, backup restores, and
+provider cleanup.
 
 ## Verification gates
 
-From the repository root, install the lockfile dependencies using the command in
-[README](../README.md#run), then run all three gates:
+Install dependencies from the repository root (see [README](../README.md#quick-start)),
+then run the three core gates:
 
 ```sh
 npm run check
@@ -11,104 +15,105 @@ npm test
 npm run test:gotosocial
 ```
 
-The baseline was verified on Linux x64 with Node.js v24.21.0. Node.js 22.13+
-is required; the GoToSocial fixture supports Linux x64 only and needs `tar`.
-Its first run needs network access to the release archive; subsequent runs use
-the cached archive and verify its checksum again. The integration suite is
-explicitly separate from `npm test`, not silently skipped on unsupported hosts.
+- **Environment:** Verified on Linux x64 with Node.js v24.21.0 (Node.js 22.13+
+  required). `test:gotosocial` supports Linux x64 only, requires `tar`, and
+  downloads the release archive on its first run before caching and re-verifying
+  its SHA-256 checksum on later runs.
+- **`npm run check`:** TypeScript type-checking across `src/`, `test/`, and
+  `integration/`.
+- **`npm test`:** Unit, adapter, process-crash, and HTTP/OIDC tests—including real
+  BBS proofs, durable keys/personas, restart-invalidated challenges, one-use
+  approvals, worker retries, and deterministic clock-controlled expiry matrices.
+- **`npm run test:gotosocial`:** Spins up isolated issuer, IdP, and unmodified
+  GoToSocial processes; registers two personas from one credential; tests OAuth
+  posting, repeat login, service restarts, and eventual worker suspension.
 
-- `check`: TypeScript checks application, unit/HTTP tests, and integration code.
-- `test`: real BBS proofs, durable keys/personas, restart-invalidated challenges,
-  one-use approvals, provider adapters, worker retries, and HTTP/OIDC boundaries.
-  The exact-expiry matrix uses a controlled clock and real IdP child processes.
-- `test:gotosocial`: isolated issuer, IdP, and unmodified GoToSocial; two personas
-  from one credential, provisioning, repeat login, service restarts, normal OAuth
-  posting, and eventual worker suspension with old-token rejection.
+### Pinned integration fixture & artifacts
 
-The integration fixture is pinned in
-[`integration/gotosocial-release.ts`](../integration/gotosocial-release.ts):
-GoToSocial **v0.22.3**, archive `gotosocial_0.22.3_linux_amd64.tar.gz`, SHA-256
-`10ae814b5389aaaf6d1e2520fd2c61767a26b1a2c000a5c02f693d2f79ca448a`.
-See the [integration report](gotosocial-integration.md) for reproduction and limits.
-A dependency or fixture upgrade requires rerunning all gates and updating the
-version-specific findings, including the [provider inventory](oidc-expiry-boundary-plan.md#installed-provider-inventory).
+- **Pinned GoToSocial release** ([`integration/gotosocial-release.ts`](../integration/gotosocial-release.ts)):
+  v0.22.3 (`gotosocial_0.22.3_linux_amd64.tar.gz`, SHA-256
+  `10ae814b5389aaaf6d1e2520fd2c61767a26b1a2c000a5c02f693d2f79ca448a`). Upgrading
+  dependencies or fixtures requires rerunning all gates and re-verifying the
+  [installed provider inventory](oidc-expiry-boundary-plan.md#installed-oidc-provider-9151-hook-inventory)
+  and [GoToSocial integration report](gotosocial-integration.md).
+- **Test artifacts:** Each run writes `.local/gts-integration-*` without touching an
+  existing `.local/demo.json` environment, and stops its processes on exit. Check
+  both `report.json` (provisioning) and `expiration-report.json` (expiry
+  enforcement) when diagnosing failures. Note that slow hosts can occasionally miss
+  a real-time pre-expiration setup window; exact millisecond boundary proof comes
+  from the deterministic `npm test` OIDC suite.
+- **Artifact retention:** Integration configs and unchanged GoToSocial logs contain
+  client secrets and OAuth callback codes/state. Keep them private and delete
+  completed run directories within 24 hours per the
+  [sensitive logging policy](sensitive-logging.md).
 
-Each integration run creates `.local/gts-integration-*` without resetting an
-existing demo, and stops its service processes on success or failure. Preserve
-`report.json`, `expiration-report.json`, and logs when diagnosing a failure;
-passing provisioning alone is not a passing expiration test. Configuration and
-logs contain secrets and OAuth callback codes/state. Keep artifacts private and
-remove completed run directories within 24 hours under the
-[sensitive logging policy](sensitive-logging.md). GoToSocial logs remain unchanged;
-other service diagnostics use fixed event categories. The fixture uses a short real-time persona
-lifetime; a setup-before-expiration assertion failure on a slow host is not
-proof of an expiry-enforcement defect. Exact boundary evidence comes from the
-deterministic OIDC suite, not wall-clock integration timing.
+## Two expiration boundaries
 
-## Two Expiration Boundaries
+Persona expiration operates across two separate trust boundaries:
 
-The IdP denies an account when `now >= persona.expiresAt`, using its clock and
-the original stored absolute deadline. Login, claims, account-bound provider
-lookups/writes, code exchange, and UserInfo cannot extend that deadline through
-stored sessions or a normal restart. Refresh is disabled. Tests cover the last
-millisecond before expiry, the exact boundary, and one millisecond after it;
-see [acceptance coverage](oidc-expiry-boundary-plan.md#implemented-acceptance-coverage).
-This is request-time authorization, not a guarantee to cancel already executing
-requests or revoke previously delivered signed data at an exact wall-clock time.
+| Boundary | Enforcement timing | What stops working |
+| --- | --- | --- |
+| **1. GChat IdP** | **Exact (`now >= persona.expiresAt`)** | New logins, `claims()`, session reuse, authorization-code exchange, and `UserInfo`. Stored sessions or restarts never extend the original UTC deadline. |
+| **2. GoToSocial** | **Eventual (via external worker)** | Existing GoToSocial OAuth tokens. IdP denial does **not** revoke tokens GoToSocial already issued; the [expiration worker](expiration-worker.md) must poll the queue and suspend the account via GoToSocial's admin API. |
 
-GoToSocial owns separate application tokens. IdP denial does **not** revoke them.
-The external worker eventually finds and suspends the account using the admin
-API. Without a working worker, those tokens can remain usable after persona
-expiry. Polling, downtime, retries, backlogs, and GoToSocial processing delay
-suspension. The integration test explicitly checks a token still works after
-the deadline before enforcement, then fails after confirmed suspension, while
-the other persona remains usable. On v0.22.3 suspension invokes deletion
-processing and requires `suspend-and-delete` acknowledgment. Existing streams,
-complete local deletion, and remote erasure are not established by these tests.
-See [worker operations](expiration-worker.md).
+Key nuances:
 
-## Restart And Restore
+- **IdP boundary:** Checked at request time (tested at `expiresAt - 1ms`,
+  `expiresAt`, and `expiresAt + 1ms`; refresh tokens are disabled). It does not
+  abort in-flight HTTP responses or retract previously delivered signed tokens.
+- **GoToSocial boundary:** Without a running worker, existing GoToSocial tokens keep
+  working after `expiresAt`. Polling intervals, downtime, retries, and GoToSocial's
+  async jobs add delay. On GoToSocial v0.22.3, suspension triggers account deletion
+  processing, so the worker requires explicit `GTS_EXPIRATION_ACTION=suspend-and-delete`
+  acknowledgment. Active WebSocket streams, full local disk erasure, and remote
+  federated deletion are not guaranteed.
 
-Normal restart with the same database and key files preserves personas and their
-deadlines, issuer identity, IdP signing/cookie keys, provider state, and expiration
-jobs. Admission challenges and persona-key login challenges live only in IdP
-memory; pending manual issuance approvals live only in issuer memory. Restarting
-the corresponding service invalidates them even before their time limit.
-Request a fresh admission challenge and proof, a fresh login challenge and
-signature, or a new operator approval. Persisted OIDC interaction state does not
-make an old persona-key challenge usable. Lost responses after a committed
-registration are a separate unresolved reconciliation problem; do not assume
-replaying the old proof recovers a receipt.
+## Normal restart vs. backup restore
 
-A backup restore is **not** an ordinary restart. An older snapshot can resurrect
-an unconsumed authorization code, removed grant/token/session, or outdated worker
-job state. Backups may contain private signing/cookie keys and bearer-token
-state; protect them as secrets. Preserving absolute persona deadlines does not
-prevent replay for personas that are still unexpired.
+### Normal service restart
 
-Use the [backup, restore, and retention runbook](backup-restore-retention.md).
-The offline `server:restore` command clears every provider artifact and reopens
-expiration jobs transactionally, preserving persona identity/deadline records
-and bound GoToSocial account IDs. Storage tests cover snapshot rollback and
-interrupted preparation. Keep restored services isolated until post-snapshot
-lifecycle records, GoToSocial tokens/accounts and relying-party state are
-reconciled. Key rotation alone cannot invalidate every database-backed bearer
-artifact; clearing IdP rows cannot revoke GoToSocial tokens. Installed backup
-and full deployment recovery drills remain operator prerequisites.
+Restarting with the same SQLite database and key files preserves:
 
-## Lazy Provider Cleanup
+- Durable **state:** Issuer BBS identity, IdP signing/cookie keys, registered
+  personas and their original `expiresAt` deadlines, OIDC sessions/codes/tokens,
+  and pending expiration jobs.
+- Deliberately **ephemeral state:** Admission challenges, persona login challenges,
+  browser wallet handoff tokens (in IdP memory), and pending issuance approvals (in
+  issuer memory) are wiped on restart. Clients simply request a fresh challenge or
+  approval. Note that if an HTTP response was lost *after* registration committed on
+  the server, replaying the old proof will fail and automatic receipt reconciliation
+  is not yet implemented.
 
-Authorization denial does not depend on a scheduled database sweep. The adapter
-filters artifacts whose own TTL has expired. An eligible-time artifact lookup
-that finds an ineligible account removes that account's provider rows; the IdP's
-eligibility checks also revoke account-bound rows. Provider destroy and grant
-revocation operations delete their corresponding records.
+### Backup restore (not an ordinary restart)
 
-There is no periodic TTL deletion job: filtered-out expired rows can remain in
-SQLite, and untouched account artifacts may remain until an eligibility check or
-explicit provider deletion. Row presence is not evidence of usable credentials,
-and denial is not evidence of physical erasure. Persona records and completed
-expiration jobs also remain stored. Do not promise disk reclamation, backup
-purging, or privacy erasure from lazy cleanup. Retention and cleanup ordering,
-including preserving identity uniqueness and worker reconciliation records,
-are defined in the retention policy; automated compaction remains P2-6 work.
+Restoring an older database snapshot is **unsafe** without offline preparation
+because an old snapshot can resurrect unconsumed authorization codes, revoked
+sessions/grants/tokens, or stale worker job states—allowing replay for personas
+whose `expiresAt` is still in the future.
+
+Always follow the [backup, restore, and retention runbook](backup-restore-retention.md):
+
+1. Keep restored services completely offline.
+2. Run `npm run server:restore -- --offline-staging /private/staging/auth.db` to
+   transactionally wipe all `oidc` provider rows and reset expiration jobs for
+   re-verification while keeping persona public keys, deadlines, and bound
+   GoToSocial account IDs intact.
+3. Reconcile post-snapshot state and revoke GoToSocial OAuth tokens/sessions
+   separately (clearing IdP tables cannot revoke GoToSocial tokens, and rotating IdP
+   keys alone does not invalidate opaque DB-backed artifacts).
+
+## Lazy OIDC provider cleanup
+
+Denying expired credentials does **not** depend on a background cleanup cron job:
+
+- The SQLite OIDC adapter filters out rows whose own TTL has passed.
+- Whenever an artifact lookup or IdP check encounters an expired persona, it
+  immediately deletes all OIDC rows bound to that account.
+- Standard `oidc-provider` `destroy` and grant-revocation calls delete their target
+  rows.
+
+Because there is no periodic sweep yet, expired OIDC rows that are never queried
+again—along with persona tombstones and completed expiration jobs—remain in SQLite.
+Row presence in SQLite does not mean a token is usable, and denial does not imply
+physical disk erasure. Tombstone compaction is tracked under `P2-6` in the
+[retention policy](backup-restore-retention.md#retention-windows-and-tombstone-rules).
