@@ -1,3 +1,4 @@
+import { challengeBytes } from './serialization.ts';
 import { z } from 'zod';
 import type { BrowserRecord } from './browser-vault.ts';
 const encoded = (length: number) => z.string().regex(/^[A-Za-z0-9_-]+$/).length(length);
@@ -14,7 +15,7 @@ export async function signApproval(input: unknown, context: z.infer<typeof appro
   const pem = /^-----BEGIN PRIVATE KEY-----\s+([A-Za-z0-9+/=\s]+)\s+-----END PRIVATE KEY-----\s*$/.exec(item.record.privateKey);
   if (!pem) throw new Error('Invalid key');
   const key = await crypto.subtle.importKey('pkcs8', decode(pem[1].replace(/\s/g, '')), 'Ed25519', false, ['sign']);
-  const message = new TextEncoder().encode(JSON.stringify([c.version, c.action, c.audience, c.nonce, c.expiresAt, c.publicKey, c.personaId, c.personaExpiresAt, c.binding]));
+  const message = challengeBytes(c);
   const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', key, message));
   return btoa(Array.from(signature, c => String.fromCharCode(c)).join('')).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }

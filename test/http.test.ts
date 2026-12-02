@@ -94,7 +94,7 @@ test('HTTP issuance, anonymous admission, OIDC code flow and signed ID token', {
   assert.match(page, /<code>email<\/code>/);
   assert.equal(r.headers.get('cache-control'), 'no-store');
   assert.match(r.headers.get('content-security-policy')!, /style-src 'self'/);
-  assert.ok(r.headers.get('content-security-policy')!.includes("form-action 'self' http://127.0.0.1:9999;"));
+  assert.ok(r.headers.get('content-security-policy')!.includes("form-action 'self' http://127.0.0.1:9999 http://127.0.0.1:3002;"));
   assert.equal(r.headers.get('referrer-policy'), 'strict-origin');
   assert.doesNotMatch(page, new RegExp(persona.id));
   const unavailable = await browser(`${interaction}?persona=${randomId()}`);
@@ -147,8 +147,22 @@ test('HTTP issuance, anonymous admission, OIDC code flow and signed ID token', {
   const challenge = await (await approval({ action: 'challenge', token: approvalToken, persona: persona.id })).json() as Challenge;
   assert.equal(challenge.binding, JSON.stringify(['wallet-v1', ctx.interaction, ctx.client, approvalToken]));
   const signed = new URLSearchParams({ token: approvalToken, signature: b64(sign(null, context(challenge), keys.privateKey)) });
+  const bridge = (walletOrigin: string, body = signed) => fetch(`${origin}/wallet-return`, {
+    method: 'POST', headers: { Origin: walletOrigin, 'Content-Type': 'application/x-www-form-urlencoded' }, body, redirect: 'manual',
+  });
+  assert.equal((await bridge('https://evil.example')).status, 403);
+  assert.equal((await bridge(origin)).status, 403);
+  assert.equal((await bridge('http://127.0.0.1:3002', new URLSearchParams({ token: approvalToken, signature: 'invalid' }))).status, 400);
+  const returned = await bridge('http://127.0.0.1:3002');
+  assert.equal(returned.status, 200);
+  assert.equal(returned.headers.get('cache-control'), 'no-store');
+  assert.equal(returned.headers.get('location'), null);
+  assert.ok((await returned.text()).includes(`action="${new URL(interaction).pathname}/wallet"`));
+  const missingCookie = await fetch(`${interaction}/wallet`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded' }, body: signed });
+  assert.equal(missingCookie.status, 400);
   assert.equal((await browser(`${interaction}/wallet`, { method: 'POST', headers: { Origin: 'https://evil.example', 'Content-Type': 'application/x-www-form-urlencoded' }, body: signed })).status, 403);
   r = await browser(`${interaction}/wallet`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded' }, body: signed });
+  assert.equal((await bridge('http://127.0.0.1:3002')).status, 400);
   assert.equal((await approval({ action: 'context', token: approvalToken })).status, 400);
   let callback: URL | undefined;
   for (let i = 0; i < 15 && r.status >= 300 && r.status < 400; i++) {

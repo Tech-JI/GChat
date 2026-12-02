@@ -43,13 +43,13 @@ async function derive(passphrase: string, salt: Uint8Array) {
     finally { raw.fill(0); }
   } finally { bytes.fill(0); }
 }
-async function encrypt(value: unknown, key: CryptoKey, salt: string): Promise<Envelope> {
+async function encrypt(value: unknown, key: CryptoKey, salt: string, format: Envelope['format'] = 'gchat-browser-vault'): Promise<Envelope> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plaintext = utf8.encode(JSON.stringify(value));
   if (plaintext.length > 2_900_000) throw new Error('Wallet exceeds storage limit');
   try {
-    const result = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad('gchat-browser-vault') }, key, plaintext));
-    return { format: 'gchat-browser-vault', version: 1, kdf: 'scrypt-N32768-r8-p1', cipher: 'aes-256-gcm', salt,
+    const result = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad(format) }, key, plaintext));
+    return { format, version: 1, kdf: 'scrypt-N32768-r8-p1', cipher: 'aes-256-gcm', salt,
       iv: encode(iv), tag: encode(result.slice(-16)), ciphertext: encode(result.slice(0, -16)) };
   } finally { plaintext.fill(0); }
 }
@@ -179,6 +179,16 @@ export class BrowserVault {
     const output = JSON.stringify(await encrypt(value, await derive(passphrase, decode(salt)), salt));
     // This records export generation, not proof that a download was saved or tested.
     await this.commit(stored.revision, { ...stored, exportedRevision: stored.revision + 1, revision: stored.revision + 1 }, s.generation);
+    return output;
+  }
+  async exportRecordFile(index: number, passphrase: string): Promise<string> {
+    const s = this.session();
+    if (utf8.encode(passphrase).length < 12) throw new Error('Use a passphrase of at least 12 UTF-8 bytes');
+    const records = await this.records();
+    if (!Number.isInteger(index) || !records[index]) throw new Error('Record unavailable');
+    const salt = encode(crypto.getRandomValues(new Uint8Array(32)));
+    const output = JSON.stringify(await encrypt({ format: 'gchat-wallet', version: 1, kind: 'backup', payload: records[index] }, await derive(passphrase, decode(salt)), salt, 'gchat-wallet-encrypted'));
+    this.assertSession(s.generation);
     return output;
   }
   async changedSinceExport() { const stored = await this.read(); return !!stored && stored.revision !== stored.exportedRevision; }

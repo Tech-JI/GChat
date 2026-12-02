@@ -106,7 +106,7 @@ IDP_ORIGIN="$(jq -r .idpOrigin .local/demo.json)" \
 
 The demo IdP uses that wallet origin by default. Loopback HTTP is a browser
 secure context for this local wallet. Use a current Chromium-based browser with
-Web Crypto Ed25519 support; allow the wallet popup when signing in.
+Web Crypto Ed25519 support; use the wallet popup or **Continue in this tab** when signing in.
 
 ### 3. Configure and start GoToSocial
 
@@ -217,7 +217,7 @@ npm run wallet -- backup --file .local/alice.json \
 ```
 
 Use an unused output filename for each backup. Keep the encrypted backup and its
-passphrase safe; the minimal browser wallet has no export or recovery controls.
+passphrase safe; the browser wallet supports encrypted exports but cannot recover lost keys.
 
 1. Open **https://127.0.0.1:8843** and choose Elk's sign-in action.
 2. Enter **127.0.0.1:8443** as the server, not the Elk or IdP address.
@@ -308,7 +308,11 @@ absolute account expiration date.
 
 ### Browser approval wallet
 
-The IdP now offers **Open wallet** for isolated-origin browser approval. Run
+The dedicated-origin [web wallet](docs/web-wallet.md) supports browser credential
+issuance with operator approval, independent persona registration, encrypted
+imports/exports and restoration. Configure `ISSUER_ORIGIN` and the trusted
+`ISSUER_PUBLIC_KEY` to enable credential acquisition and registration. The IdP
+also offers **Open wallet** for isolated-origin browser approval. Run
 `npm run wallet:web` to serve the wallet at `http://127.0.0.1:3002`. Import a
 CLI-encrypted persona backup containing its receipt, then explicitly approve the
 selected persona and expiration. See [browser wallet approval](docs/browser-wallet-approval.md)
@@ -339,9 +343,11 @@ only records an export operation, not that a download was saved or tested.
 The foundation exposes `BrowserVault.persistence()` for the browser persistence
 request and `benchmarkKdf()` for device-specific measurement. Persistence denial,
 profile clearing, quota exhaustion, lost passphrases, and lost browser profiles
-remain destructive conditions. The minimal approval UI integrates vault creation,
-unlock/lock, and encrypted persona-backup import. Full onboarding, export controls,
-credential management, and browser registration remain P2-1/P2-2 work.
+remain destructive conditions. The web wallet integrates onboarding, unlock/lock,
+encrypted import/export, credential management, and worker-based registration.
+Cross-browser/mobile-device acceptance remains P2-3 work. The P2-2 browser contract
+includes a top-level POST fallback via **Continue in this tab** when popups are
+blocked or unsuitable.
 
 All accounts are temporary for now. `--expires-at` is required: supply a UTC ISO
 timestamp such as `2027-01-01T12:00:00.000Z`, in the future and within seven days

@@ -1,5 +1,6 @@
 import { randomBytes, createPublicKey, verify } from 'node:crypto';
 import { z } from 'zod';
+import { challengeBytes } from './serialization.ts';
 
 export const DAY = 86_400_000;
 export const epoch = (now = Date.now()) => Math.floor(now / DAY);
@@ -24,8 +25,7 @@ export const challengeSchema = z.object({
 export type Challenge = z.infer<typeof challengeSchema>;
 export function context(input: Challenge) {
   const c = challengeSchema.parse(input);
-  return bytes([c.version, c.action, c.audience, c.nonce, c.expiresAt,
-    c.publicKey, c.personaId, c.personaExpiresAt, c.binding]);
+  return challengeBytes(c);
 }
 export function keyProof(c: Challenge, signature: string) {
   return verify(null, context(c), parseKey(c.publicKey), Buffer.from(encoded(64).parse(signature), 'base64url'));

@@ -41,6 +41,7 @@ export async function browserCoverage(fixture: {
       await page.locator('#approve').focus();
       await page.keyboard.press('Enter');
       const wallet = await opened;
+      wallet.on('dialog', dialog => dialog.accept());
       await wallet.locator('#unlock').waitFor();
       assert.equal(new URL(wallet.url()).origin, walletOrigin);
       phase = 'create vault';

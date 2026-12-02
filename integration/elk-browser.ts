@@ -115,6 +115,7 @@ export async function elkCoverage(fixture: {
       const walletPromise = page.waitForEvent('popup');
       await page.locator('#approve').click();
       const wallet = await walletPromise;
+      wallet.on('dialog', dialog => dialog.accept());
       phase = `wallet import ${i}`;
       await wallet.locator('#unlock').waitFor();
       await wallet.fill('#passphrase', 'elk wallet integration');

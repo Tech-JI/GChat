@@ -61,6 +61,7 @@ test('isolated wallet popup imports encrypted persona, explicitly approves, and 
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   t.after(() => browser.close());
   const page = await browser.newPage();
+  page.on('popup', popup => popup.on('dialog', dialog => dialog.accept()));
   await page.goto(idp);
   await page.screenshot({ path: join(directory, 'idp-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 375, height: 667 });
@@ -78,10 +79,10 @@ test('isolated wallet popup imports encrypted persona, explicitly approves, and 
   await popup.waitForFunction(() => !(document.querySelector('#approve') as HTMLButtonElement).disabled);
   assert.equal(completed, 0);
   assert.ok((await popup.locator('#selected').textContent())?.includes(receipt.id));
-  await popup.screenshot({ path: join(directory, 'wallet-desktop.png'), mask: [popup.locator('#selected'), popup.locator('#persona'), popup.locator('input')], fullPage: true });
+  await popup.screenshot({ path: join(directory, 'wallet-desktop.png'), mask: [popup.locator('#selected'), popup.locator('#persona'), popup.locator('#personas'), popup.locator('input')], fullPage: true });
   await popup.setViewportSize({ width: 375, height: 667 });
   assert.equal(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  await popup.screenshot({ path: join(directory, 'wallet-mobile.png'), mask: [popup.locator('#selected'), popup.locator('#persona'), popup.locator('input')], fullPage: true });
+  await popup.screenshot({ path: join(directory, 'wallet-mobile.png'), mask: [popup.locator('#selected'), popup.locator('#persona'), popup.locator('#personas'), popup.locator('input')], fullPage: true });
   await popup.click('#approve'); await page.getByText('Approved', { exact: true }).waitFor();
   assert.equal(completed, 1);
   await page.goto(idp);

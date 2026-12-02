@@ -137,7 +137,7 @@ short-lived interaction-bound capabilities, one-use signatures, cancellation,
 timeout, and restart invalidation are covered by unit and HTTP tests. CLI signing
 remains available. See [browser wallet approval](browser-wallet-approval.md) for
 the contract and limits. Browser registration/BBS management remain P2-1;
-top-level redirect fallback and the broader browser matrix remain P2-2/P2-3.
+top-level navigation and the broader browser matrix are covered by P2-2/P2-3.
 
 - Add approval through the isolated-origin web wallet using a narrowly scoped browser handoff; retain the CLI signing path for diagnostics. Implement the minimum browser crypto and storage foundation from P1-2/P2-1 before this flow; P2-1 covers the complete wallet experience.
 - Bind every request to the IdP origin, client, persona, interaction, challenge, and expiration, and return only the persona-key signature to the IdP.
@@ -298,6 +298,15 @@ active-active IdP or multi-worker deployment support.
 
 **Scope:** frontend, wallet, security, accessibility
 
+**Status:** Complete for the Chromium prototype baseline. The dedicated-origin
+wallet supports onboarding, locking, credential requests with operator approval,
+validated imports, worker-based BBS registration, independent persona keys,
+absolute expiry, encrypted full-wallet and CLI-compatible exports, and restoration.
+Real issuer/IdP browser tests cover issuance, registration and fresh-profile restore.
+See [web wallet](web-wallet.md) for configuration, operator APIs, acceptance and
+failure limits. Cross-browser/mobile-device acceptance remains P2-3; production
+review, account reconciliation and lost-key recovery are not implied.
+
 - Use Elk as the planned ActivityPub web-client base for the GoToSocial account surface; do not fork the Mastodon web frontend or make Elk responsible for the GChat OIDC provider interaction.
 - Build the wallet as a browser application on its own origin; optional PWA installation must not be required for use.
 - Integrate the encrypted IndexedDB vault and user-controlled encrypted exports from P1-2, with onboarding, unlock/lock, backup reminders, file import/export, and restore flows. Use standard file selection/download as the baseline, not mandatory File System Access APIs.
@@ -315,6 +324,16 @@ active-active IdP or multi-worker deployment support.
 ### P2-2: Establish a browser-wallet integration contract
 
 **Scope:** frontend, wallet, backend, protocol, security
+
+**Status:** Complete for the Chromium prototype baseline. The version 1
+[browser wallet contract](browser-wallet-approval.md) specifies strict popup
+messages, authenticated client context, two-minute interaction-bound capabilities,
+and a top-level POST fallback with no secrets in URLs. A same-origin continuation
+preserves Lax interaction cookies and the existing completion checks. Unit, HTTP,
+and cross-site Chromium tests cover origin/source/correlation, approval, denial,
+replay, missing cookies, concurrent tabs, locked entry and narrow layouts.
+Header requirements and POST-history/interruption limits are documented; broader
+browser/device acceptance and independent review remain P2-3/P3-7 gates.
 
 - Define an isolated-origin browser handoff using a user-initiated wallet popup and exact-origin messaging, with a reviewed top-level redirect fallback for mobile and blocked popups. Do not require a loopback service, extension, or native deep link.
 - Validate message origin, source window, request correlation, action, and expiration; never use wildcard target origins or put secrets in URLs. Review opener isolation headers and mobile navigation behavior.
@@ -456,14 +475,14 @@ The repository currently demonstrates:
 - Standard authorization-code OIDC integration with GoToSocial v0.22.3.
 - External-worker enforcement of expired GoToSocial access on an eventual basis.
 - Deterministic OIDC restart-and-expiry-boundary HTTP acceptance coverage.
-- A minimal isolated-origin browser approval wallet with encrypted persona import and explicit sign-in confirmation.
+- An isolated-origin web wallet with operator-approved browser credential issuance, persona registration, encrypted imports/exports, and explicit sign-in confirmation.
+- An isolated-origin browser handoff with popup approval and a top-level POST fallback, without secrets in URLs.
 - Unit, HTTP, and isolated GoToSocial integration tests.
 - Unchanged GoToSocial logs that retain sensitive OIDC callback query data; P1-5 remediation of repository-owned services and diagnostic capture does not eliminate this exposure.
 
 The project does not yet provide:
 
-- A complete web wallet application with browser registration, credential management, and file export UI.
-- A reviewed top-level redirect fallback for the popup approval handoff.
+- Cross-browser and physical-mobile acceptance of the web wallet beyond the Chromium prototype baseline.
 - Remote federation validation.
 - Persona recovery, key rotation, renewal, private revocation, persistent personas, or manual revocation.
 - Production-grade anonymity, traffic-analysis resistance, or independent security review.

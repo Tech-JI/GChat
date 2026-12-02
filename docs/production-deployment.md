@@ -94,10 +94,21 @@ are not protected by CORS and retain their protocol authentication requirements.
 Block public `/approve` at the issuer edge; expose it only through an authenticated
 operator network, still requiring the issuer bearer token. No operator browser UI.
 
-Wallet CSP is default-deny with self-only scripts/styles, exact IdP connect-src,
-no frames, base URL or form submissions. No external scripts, fonts, analytics,
+The top-level fallback accepts exact IdP-origin form POSTs at wallet `/approval`
+and exact wallet-origin form POSTs at IdP `/wallet-return`; these are navigation
+endpoints, not credentialed CORS APIs. The return page requires an explicit
+same-origin continuation before cookie-bound completion. Capabilities and signatures
+must never enter proxy body capture. See the [version 1 contract](browser-wallet-approval.md).
+
+Wallet CSP is default-deny with self-only scripts/styles, configured IdP/issuer
+connect-src, no frames or base URL, and form-action limited to the configured IdP.
+IdP interaction form-action also permits the configured wallet and GoToSocial.
+No external scripts, fonts, analytics,
 telemetry, service workers, PWA installation or remote translation. Do not set
 COOP `same-origin`: it breaks the reviewed cross-origin popup opener handoff.
+Keep COOP absent on both popup surfaces; the explicit top-level fallback does not
+need an opener. Form pages use strict-origin referrers to preserve Origin checks
+without exposing paths or queries. Test the actual proxy headers on target browsers.
 Encryption at rest does not protect an unlocked vault from malicious wallet JS.
 Deploy a reviewed immutable application and lockfile using `npm ci`; wallet
 bundling uses local esbuild dependencies, never browser CDN imports. Build/install

@@ -53,7 +53,7 @@ this procedure unless the intermediate storage is secure.
 
 ## Browser Vault
 
-`src/browser-vault.ts` is the storage foundation for the future wallet origin. It
+`src/browser-vault.ts` is the storage foundation used by the [web wallet](web-wallet.md). It
 stores one strict `gchat-browser-vault` version-1 envelope in IndexedDB. The
 ciphertext contains a full `gchat-wallet-collection` with credentials, hidden
 values, persona keys, receipts, and identifying metadata. It never writes wallet
@@ -83,8 +83,10 @@ restored successfully. The browser application must request persistent storage v
 `BrowserVault.persistence()`, handle denial and quota failure, and use
 `benchmarkKdf()` on supported mobile browsers. Clearing site data or losing a
 browser profile still destroys the local copy; encrypted exports are the recovery
-path. Browser onboarding, file pickers/downloads, and the isolated approval handoff
-remain P2-1/P2-2 work.
+path. Browser onboarding, file pickers/downloads, worker crypto and popup approval
+are implemented. `exportRecordFile()` produces a CLI-compatible encrypted backup
+for one selected credential or persona without marking the full wallet backed up.
+Top-level redirect fallback remains P2-2 work.
 
 ## Backup And Restore
 

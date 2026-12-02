@@ -68,7 +68,7 @@ app.use('/interaction', (_req, res, next) => {
   // Chromium suppresses the Origin of form POSTs under no-referrer. Send only
   // the origin so same-origin CSRF validation works without leaking path/query.
   res.set('Referrer-Policy', 'strict-origin');
-  res.set('Content-Security-Policy', `default-src 'none'; script-src 'self'; style-src 'self'; object-src 'none'; form-action 'self' ${redirect.origin}; base-uri 'none'; frame-ancestors 'none'`);
+  res.set('Content-Security-Policy', `default-src 'none'; script-src 'self'; style-src 'self'; object-src 'none'; form-action 'self' ${redirect.origin} ${walletOrigin}; base-uri 'none'; frame-ancestors 'none'`);
   next();
 });
 app.get('/wallet-login.js', (_req, res) => res.type('js').send(readFileSync(new URL('./interaction-browser.js', import.meta.url), 'utf8')));
@@ -81,10 +81,24 @@ app.use('/wallet-approval', (req, res, next) => {
   next();
 });
 app.post('/wallet-approval', json, (req, res) => {
-  const body = z.object({ token: encoded(32), action: z.enum(['context', 'challenge', 'cancel']), persona: encoded(32).optional() }).strict().parse(req.body);
+  const body = z.discriminatedUnion('action', [
+    z.object({ token: encoded(32), action: z.literal('context') }).strict(),
+    z.object({ token: encoded(32), action: z.literal('cancel') }).strict(),
+    z.object({ token: encoded(32), action: z.literal('challenge'), persona: encoded(32) }).strict(),
+  ]).parse(req.body);
   if (body.action === 'context') res.json(handoffs.context(body.token));
   else if (body.action === 'cancel') { handoffs.cancel(body.token); res.json({ cancelled: true }); }
   else res.json(handoffs.challenge(body.token, encoded(32).parse(body.persona)));
+});
+app.post('/wallet-return', express.urlencoded({ extended: false, limit: '4kb' }), (req, res) => {
+  if (req.headers.origin !== walletOrigin) { res.sendStatus(403); return; }
+  const body = z.object({ token: encoded(32), signature: encoded(64).optional() }).strict().parse(req.body);
+  const context = handoffs.context(body.token);
+  // A same-origin continuation restores Lax-cookie access without weakening the
+  // cookie-bound interaction endpoint or putting the result in a redirect URL.
+  res.set('Referrer-Policy', 'strict-origin');
+  res.set('Content-Security-Policy', `default-src 'none'; style-src 'self'; form-action 'self' ${redirect.origin}; base-uri 'none'; frame-ancestors 'none'`);
+  res.type('html').send(interactionPage('Return to sign-in', `<form method="post" action="/interaction/${encodeURIComponent(context.interaction)}/wallet"><input type="hidden" name="token" value="${html(body.token)}">${body.signature ? `<input type="hidden" name="signature" value="${html(body.signature)}">` : ''}<button>Continue</button></form>`));
 });
 app.post('/interaction/:uid/wallet', express.urlencoded({ extended: false, limit: '4kb' }), async (req, res) => {
   if (req.headers.origin !== origin) { res.sendStatus(403); return; }
@@ -110,6 +124,14 @@ app.post('/interaction/:uid/wallet', express.urlencoded({ extended: false, limit
     return;
   }
   await provider.interactionFinished(req, res, { login: { accountId: p.id, remember: false } }, { mergeWithLastSubmission: false });
+});
+app.use(['/admission/challenge', '/admission/register'], (req, res, next) => {
+  if (req.headers.origin) {
+    if (req.headers.origin !== walletOrigin) { res.sendStatus(403); return; }
+    res.set({ 'Access-Control-Allow-Origin': walletOrigin, 'Vary': 'Origin', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.sendStatus(204); return; }
+  }
+  next();
 });
 app.post('/admission/challenge', json, (req, res) => {
   const body = z.object({ publicKey: publicKeySchema, personaExpiresAt: z.number().int().positive().safe() }).strict().parse(req.body);
@@ -160,7 +182,7 @@ app.post('/interaction/:uid', express.urlencoded({ extended: false, limit: '4kb'
 const interactionErrors: ErrorRequestHandler = (_error, _req, res, _next) => {
   res.status(400).type('html').send(interactionFailure('Sign-in unavailable', 'The sign-in expired, was interrupted, or could not be verified.'));
 };
-app.use('/interaction', interactionErrors);
+app.use(['/interaction', '/wallet-return'], interactionErrors);
 app.use(provider.callback());
 app.use(errors);
 app.listen(listenPort('IDP_PORT', Number(new URL(origin).port) || 3000), listenHost('IDP_HOST'), () => diagnostic('idp_ready'));

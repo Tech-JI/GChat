@@ -12,7 +12,7 @@ function setup(blocked = false) {
   const messages: any[] = [], inputs: any[] = [];
   const popup = { closed: false, close() { this.closed = true; }, focus() {}, postMessage(...args: any[]) { messages.push(args); } };
   const elements: Record<string, any> = {
-    '#approve': { dataset: { wallet: origin, token } }, '#cancel': {}, '#status': {}, '#retry': { hidden: true },
+    '#approve': { dataset: { wallet: origin, token } }, '#redirect-wallet': {}, '#cancel': {}, '#status': {}, '#retry': { hidden: true },
     '#result': { submit() { submitted++; }, append(input: any) { inputs.push(input); } },
   };
   runInNewContext(readFileSync('src/interaction-browser.js', 'utf8'), {
@@ -34,6 +34,7 @@ test('interaction accepts only the selected wallet window, origin, version and c
     { origin, source: {}, data },
     { origin, source: popup, data: { ...data, version: 2 } },
     { origin, source: popup, data: { ...data, token: 'C'.repeat(43) } },
+    { origin, source: popup, data: { ...data, extra: 'unexpected' } },
     { origin, source: popup, data: { ...data, signature: 'bad' } },
   ]) h.listeners.message(event);
   assert.equal(h.submitted(), 0);
@@ -71,6 +72,18 @@ test('blocked wallet, denial, closure, timeout and restored pages have recoverab
   }
 });
 
+test('top-level handoff closes the popup and ignores its late response', () => {
+  const h = setup(); h.open();
+  let prevented = false;
+  h.elements['#redirect-wallet'].onsubmit({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(h.popup.closed, true);
+  h.message({ version: 1, action: 'signed', token: h.token, signature: 'B'.repeat(86) });
+  assert.equal(h.submitted(), 0);
+  h.elements['#redirect-wallet'].onsubmit({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+});
+
 test('IdP page escapes request context, labels controls and keeps diagnostics collapsed', () => {
   const page = loginPage({ uid: 'uid', client: '<script>evil</script>', scopes: 'openid email <img>', wallet: 'http://127.0.0.1:3002', token: 'A'.repeat(43), expiresAt: 1234 });
   const $ = load(page);
@@ -83,6 +96,9 @@ test('IdP page escapes request context, labels controls and keeps diagnostics co
   assert.equal($('details').attr('open'), undefined);
   assert.equal($('label[for="persona"]').length, 1);
   assert.equal($('#retry').attr('href'), '/interaction/uid');
+  assert.equal($('#redirect-wallet').attr('method'), 'post');
+  assert.equal($('#redirect-wallet').attr('action'), 'http://127.0.0.1:3002/approval');
+  assert.equal($('#redirect-wallet input').attr('value'), 'A'.repeat(43));
   assert.equal($('input[name="signature"]').length, 0);
   assert.match(interactionFailure('Unavailable', 'Try again'), /role="alert"/);
 });

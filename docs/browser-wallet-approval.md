@@ -1,9 +1,10 @@
 # Browser Wallet Approval
 
-P1-3 adds a minimal approval wallet, separate from the IdP interaction UI and
-Elk/GoToSocial. It is not the complete P2-1 wallet application. Registration and
-BBS proof generation remain in the CLI; the browser approval application accepts
-only encrypted persona backups with matching receipts, not BBS credentials.
+P1-3 introduced isolated-origin approval, separate from the IdP interaction UI and
+Elk/GoToSocial. The [P2-1 web wallet](web-wallet.md) now also supports browser
+credential issuance, BBS registration, encrypted imports/exports, and restoration.
+This document specifies the version 1 popup and top-level POST approval contract;
+credential proofs never pass through that handoff.
 
 ## Run
 
@@ -31,15 +32,16 @@ incomplete persona without a receipt cannot sign in. On an OIDC sign-in, choose
 **Open wallet**, create or unlock the browser vault, import the encrypted persona
 backup, select a persona, and explicitly approve. The screen shows the actual
 OIDC client ID, IdP origin, selected persona ID and absolute expiration. Keep the
-original encrypted backup: this minimal UI has no export control or key recovery.
+original encrypted backup or generate a new full-wallet export; there is no key recovery.
 Clearing browser storage can destroy the imported wallet; lost passphrases cannot
-be recovered. Full export/onboarding/registration UX remains P2-1.
+be recovered. Full export, onboarding and registration are covered by P2-1.
 
 Web Crypto Ed25519, IndexedDB, and secure-context APIs are required. Unsupported
 browsers fail closed. A supported desktop/mobile browser matrix is not yet
-established. Popup blocking shows an error and allows retry/cancellation; there
-is no top-level redirect fallback yet (P2-2). Do not configure opener-isolating
-COOP headers on these two surfaces without revisiting this protocol.
+established. **Continue in this tab** is available for mobile, blocked popups, or
+opener isolation. It uses top-level form POST navigation, not query parameters,
+fragments, native deep links, extensions, or a loopback daemon. The deployed wallet
+and IdP may be separate HTTPS sites. Loopback origins are development fixtures only.
 
 ## Contract And Boundaries
 
@@ -51,8 +53,9 @@ COOP headers on these two surfaces without revisiting this protocol.
   correlation. Messages always specify an exact target origin.
 - The wallet receives the capability via `postMessage`, then obtains context
   directly from the configured IdP using credential-free POST requests. CORS is
-  restricted to that wallet origin and `/wallet-approval`; no admission or OIDC
-  endpoints are opened to cross-origin browser requests.
+  restricted to that wallet origin and `/wallet-approval` for this contract;
+  admission and issuer APIs have separate P2-1 policies, and OIDC endpoints are
+  not opened to cross-origin browser requests.
 - Persona selection stays local until approval. Only the selected persona ID is
   sent to request a challenge. The IdP never receives a persona list, BBS
   credentials, hidden values, or private keys. The response to the interaction
@@ -81,6 +84,76 @@ COOP headers on these two surfaces without revisiting this protocol.
 The CLI diagnostic form is still available under **CLI diagnostics**. It keeps
 the existing challenge/signature format and expiry behavior.
 
+## Version 1 Wire Schemas
+
+All objects reject unknown fields. Encodings are unpadded base64url: capabilities
+and persona IDs are 43 characters (32 random/hash bytes), signatures 86 characters
+(64 Ed25519 bytes). No negotiation or silent downgrade is supported.
+
+| Transport | Request or response |
+| --- | --- |
+| Wallet to opener | `{version: 1, action: "ready"}` |
+| IdP to popup | `{version: 1, action: "approve", token}` |
+| Wallet to opener | `{version: 1, action: "signed", token, signature}` or `{version: 1, action: "denied", token}` |
+| POST `/wallet-approval` JSON | `{token, action: "context"}`, `{token, action: "challenge", persona}`, or `{token, action: "cancel"}` |
+| Context response | `{version: 1, audience, client, interaction, expiresAt}` |
+| Challenge response | Strict `gchat-v2` login challenge validated by `signApproval` |
+| POST wallet `/approval` form | `{token}` |
+| POST IdP `/wallet-return` form | `{token, signature?}`; absence means denial |
+| POST IdP `/interaction/:uid/wallet` form | `{token, signature?}` |
+
+Form and API routes are the version 1 contract; their bodies do not add a second
+version field. Breaking changes require distinct routes and message versions.
+The context comes from the configured IdP, never a supplied client name or return
+URL. `expiresAt` is an absolute Unix-millisecond deadline, at most two minutes
+after creation. Challenge selection does not extend the capability deadline.
+Network failures are generic and require fresh approval; API calls omit cookies,
+reject redirects, and time out after 15 seconds. Ready messages contain no wallet
+identity, persona count, or vault status. Approval exposes only the chosen persona.
+
+## Top-Level Navigation And Headers
+
+1. A user submits **Continue in this tab** from the cookie-bound IdP interaction.
+   The popup is closed and its late messages are ignored. The form posts only the
+   capability to the fixed configured wallet `/approval` endpoint.
+2. The wallet accepts only the exact configured IdP Origin, validates the bounded
+   form, renders a no-store page, then fetches authoritative context. It starts
+   locked, with no remembered selection. The same explicit persona approval or
+   denial controls used by the popup apply.
+3. The wallet posts the signature or denial to the fixed IdP `/wallet-return`
+   endpoint. This endpoint accepts only the configured wallet Origin, validates
+   schema and live capability, and renders a no-store **Continue** form. It does
+   not log in, consume the capability, accept return URLs, or require cross-site
+   cookies. It derives the interaction path from server-held context.
+4. Clicking **Continue** submits from the IdP origin to the original interaction.
+   The existing Origin, interaction-cookie, client, eligibility, expiry and
+   one-use checks apply. This explicit same-origin step supports SameSite=Lax
+   without changing cookies to SameSite=None. Missing/wrong cookies fail closed.
+
+The continuation is intentionally not an HTTP redirect carrying the result.
+Capabilities/signatures appear only in memory, HTML and POST bodies, never URLs,
+localStorage, sessionStorage, caches or wallet exports. Browsers can retain POST
+bodies in session history despite `no-store`; do not claim history erasure. Back,
+reload, restoration or interrupted navigation is not recovery: request a fresh
+approval from the application. Wallet pagehide locks and invalidates its request;
+BFCache restoration cannot sign again. Resubmission cannot replay a consumed or
+expired capability. An abandoned return page expires after the original deadline.
+
+Both surfaces deny framing. CSP permits only the configured cross-origin form
+destinations; Referrer-Policy is `strict-origin` on form pages so Chromium sends
+Origin while excluding paths and queries. Other service responses remain
+`no-referrer`. Keep COOP absent (`unsafe-none`) on both surfaces when enabling the
+popup path; COOP `same-origin`, `noopener`, or a proxy that severs opener references
+breaks that path. The top-level flow needs no opener and remains the explicit
+alternative. Do not add COEP/cross-origin isolation headers without browser tests.
+Reverse proxies must preserve these headers and never log form bodies.
+
+Multiple interactions have separate capabilities; replacing one invalidates only
+that interaction. There is no persisted last persona, person-to-personas lookup,
+shared-browser auto-approval, or wallet telemetry. A shared profile still contains
+the same encrypted vault; tab locking is local, not a promise to lock other tabs.
+Elk remains solely a GoToSocial OAuth client and receives none of this wallet data.
+
 ## IdP Interaction UI
 
 The same-origin GChat page shows the OIDC client ID and requested scope names.
@@ -88,7 +161,7 @@ Persona selection and explicit approval remain on the wallet origin, not in Elk
 or the IdP page. CLI challenge/signature forms are collapsed diagnostics, not the
 primary flow. The IdP page uses no browser storage, remote assets or analytics;
 responses are `no-store` with self-only script/style CSP. Interaction forms allow
-only the IdP and configured GoToSocial origin, because Chromium enforces
+only the IdP, configured wallet, and configured GoToSocial origin, because Chromium enforces
 `form-action` across the OIDC redirect chain. Interaction pages use
 `Referrer-Policy: strict-origin`: paths and query strings are omitted while
 Chromium retains the Origin header required by the form POST CSRF check.
@@ -115,6 +188,15 @@ to eligibility checks; this change adds no remembered persona preference.
 field substitution, wrong interaction/client, expiration, cancellation, restart,
 replay, message origin/source/correlation checks, and HTTP OIDC completion with
 cross-origin approval and final-submission origin checks.
+
+The real-service `integration/wallet-application.test.ts` also covers cross-site
+(`localhost` versus `127.0.0.1`) top-level approval and denial, simultaneous tabs
+completed out of order, fresh locked entry, consumed-capability rejection, and
+375px/1280px continuation screenshots. HTTP tests reject forged origins, malformed
+results, absent interaction cookies, and replayed returns. Unit tests reject
+extra message fields and popup responses arriving after a top-level handoff.
+This is a Chromium baseline, not physical-device, Safari/Firefox, installed TLS
+proxy, or independent security-review acceptance; those remain P2-3/P3-7 gates.
 
 `npm run test:wallet-browser` runs a Playwright popup integration test against the
 real bundled wallet with an isolated protocol fixture. It imports a CLI-encrypted

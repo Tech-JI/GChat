@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { BBS } from 'bbs-node-reference/src/bbs.ts';
 import { z } from 'zod';
-import { b64, bytes, context, encoded, epoch, randomId, type Challenge } from './protocol.ts';
+import { b64, encoded, epoch, randomId, context, type Challenge } from './protocol.ts';
+import { eligibilityHeader, eligibilityMessages } from './serialization.ts';
 
-const HEADER = bytes(['gchat-eligibility', 1, 'draft14-shake256']);
+const HEADER = eligibilityHeader();
 const DISCLOSED = [0, 1, 2];
 export const credentialSchema = z.object({
   version: z.literal(1), eligible: z.literal(true), epoch: z.number().int().nonnegative(),
@@ -21,9 +22,7 @@ export class BbsCrypto {
   private constructor(generators: Awaited<ReturnType<BBS['create_generators']>>) { this.generators = generators; }
   static async create() { return new BbsCrypto(await new BBS().create_generators(4)); }
   private messages(e: number, secret?: string) {
-    const messages: unknown[] = [1, true, e];
-    if (secret !== undefined) messages.push(secret);
-    return messages.map(value => this.bbs.MapMessageToScalarAsHash(bytes(value)));
+    return eligibilityMessages(e, secret).map(value => this.bbs.MapMessageToScalarAsHash(value));
   }
   issuer(seed: Uint8Array = randomBytes(32)) {
     const sk = this.bbs.KeyGen(seed);

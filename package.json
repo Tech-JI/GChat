@@ -9,7 +9,7 @@
   "scripts": {
     "demo": "tsx src/demo.ts",
     "test": "tsx --test test/*.test.ts",
-    "test:wallet-browser": "tsx --test integration/wallet-browser.test.ts",
+    "test:wallet-browser": "tsx --test integration/wallet-browser.test.ts integration/wallet-application.test.ts",
     "test:gotosocial": "tsx --test integration/gotosocial.test.ts",
     "test:gotosocial-browser": "GTS_BROWSER=1 tsx --test integration/gotosocial.test.ts",
     "test:gotosocial-elk": "tsx integration/elk-run.ts",
