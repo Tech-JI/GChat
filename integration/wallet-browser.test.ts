@@ -63,6 +63,10 @@ test('isolated wallet popup imports encrypted persona, explicitly approves, and 
   const page = await browser.newPage();
   page.on('popup', popup => popup.on('dialog', dialog => dialog.accept()));
   await page.goto(idp);
+  await page.getByRole('heading', { name: 'Sign in with your wallet' }).waitFor();
+  await page.getByRole('region', { name: 'Requesting application' }).waitFor();
+  await page.getByRole('region', { name: 'Choose a persona' }).waitFor();
+  await page.getByRole('status').filter({ hasText: 'Ready to connect to your wallet.' }).waitFor();
   await page.screenshot({ path: join(directory, 'idp-desktop.png'), fullPage: true });
   await page.setViewportSize({ width: 375, height: 667 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
@@ -70,7 +74,9 @@ test('isolated wallet popup imports encrypted persona, explicitly approves, and 
   await page.locator('#approve').focus();
   const popupPromise = page.waitForEvent('popup'); await page.keyboard.press('Enter'); const popup = await popupPromise;
   await popup.waitForSelector('#unlock');
-  await popup.fill('#passphrase', 'test wallet password'); await popup.click('#create');
+  await popup.getByLabel('Wallet passphrase').fill('test wallet password');
+  await popup.getByRole('button', { name: 'Create wallet' }).focus();
+  await popup.keyboard.press('Enter');
   await popup.getByText('No available personas.', { exact: true }).waitFor();
   const backup = join(directory, 'persona.json');
   await saveRecord(backup, 'backup', { kind: 'persona', record: { audience: idp, publicKey, privateKey: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(), expiresAt: receipt.expiresAt }, receipt }, 'test backup password');

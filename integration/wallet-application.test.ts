@@ -49,8 +49,13 @@ test('browser onboarding, operator issuance, BBS registration, encrypted export 
   t.after(() => browser.close());
   const context = await browser.newContext(); const page = await context.newPage();
   page.on('dialog', dialog => dialog.accept());
-  await page.goto(wallet); await page.fill('#passphrase', 'test wallet password'); await page.click('#create');
-  await page.getByText('No available personas.', { exact: true }).waitFor();
+  await page.goto(wallet);
+  await page.getByRole('heading', { name: 'GChat wallet' }).waitFor();
+  await page.getByLabel('Wallet passphrase').fill('test wallet password');
+  await page.getByRole('button', { name: 'Create wallet' }).focus();
+  assert.equal(await page.evaluate(() => document.activeElement?.matches(':focus-visible')), true);
+  await page.keyboard.press('Enter');
+  await page.getByRole('status').filter({ hasText: 'No available personas.' }).waitFor();
   await page.click('#request-credential'); await page.locator('#issuance').filter({ hasText: 'Pending' }).waitFor();
   const list = await (await fetch(issuer + '/credential-requests', { headers: { Authorization: `Bearer ${admin}` } })).json() as any[];
   assert.equal(list.length, 1);
@@ -92,7 +97,14 @@ test('browser onboarding, operator issuance, BBS registration, encrypted export 
   const personas = records.filter(r => r.kind === 'persona');
   assert.equal(new Set(personas.map(r => r.record.publicKey)).size, 2);
   assert.ok(personas.every(r => r.receipt && r.receipt.expiresAt === new Date(local).getTime()));
-  await page.click('#lock'); await page.locator('#unlocked').waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Lock', exact: true }).click(); await page.locator('#unlocked').waitFor({ state: 'hidden' });
+  assert.equal(await page.getByLabel('Wallet passphrase').inputValue(), '');
+  await page.getByLabel('Wallet passphrase').fill('wrong wallet password');
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Operation failed.' }).waitFor();
+  await page.getByLabel('Wallet passphrase').fill('test wallet password');
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Wallet unlocked.' }).waitFor();
   // A fresh browser profile restores only from the user-controlled file.
   const restored = await browser.newPage(); restored.on('dialog', dialog => dialog.accept());
   await restored.goto(wallet); await restored.fill('#passphrase', 'restored wallet password'); await restored.click('#create');

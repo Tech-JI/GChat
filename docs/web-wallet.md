@@ -105,6 +105,14 @@ and existing foundations. The browser gate uses real issuer/IdP processes for
 operator-approved issuance, two independent registrations (server verification
 of browser BBS proofs and Ed25519 signatures), desktop/375px layouts, encrypted
 export, Node-side validation, CLI-compatible export, and fresh-profile restore.
-The popup fixture also tests CLI-to-browser encrypted import and sign-in/denial.
-Screenshots mask private UI content and are removed with fixture directories.
-Full GoToSocial/Elk browser acceptance remains a separate integration gate.
+Playwright assertions use accessible names and live regions, create the vault
+through keyboard activation, check visible focus and wrong-passphrase recovery,
+and verify lock clears the passphrase before a successful unlock. The IdP
+component test checks semantic regions/status/alert roles and HTML escaping. The
+vault unit suite covers migration, tampering, quota failures, multi-tab conflicts,
+locking, persistence denial, and ensures plaintext secrets/provider fields are
+absent from IndexedDB and exports. Screenshots mask private UI content and are
+removed with fixture directories. Browser coverage remains Chromium-only; it
+does not establish support for other engines, physical mobile KDF performance,
+or assistive-technology combinations. Full GoToSocial/Elk browser acceptance
+remains a separate integration gate.

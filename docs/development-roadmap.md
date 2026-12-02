@@ -346,7 +346,16 @@ browser/device acceptance and independent review remain P2-3/P3-7 gates.
 
 ### P2-3: Add frontend component and browser test coverage
 
-**Scope:** frontend, accessibility, testing, privacy
+**Status:** Partial. Component tests now assert semantic headings/regions, live
+status and alert roles, and escaping of untrusted client/error text. Chromium
+wallet/IdP flows exercise accessible-name locators, keyboard activation, visible
+focus, wrong-passphrase recovery, explicit lock/unlock, encrypted export/restore,
+and desktop/375px layouts. Existing vault tests cover migration, interrupted
+updates, multi-tab locking/conflicts, tampering, quota failure, persistence
+denial, and plaintext/provider-artifact exclusion. See [web wallet](web-wallet.md)
+for the automated baseline. Elk keyboard/screen-reader coverage, other browser
+engines, physical-mobile KDF performance, and assistive-technology acceptance
+remain open.
 
 - Test desktop, mobile, narrow-width, keyboard-only, and screen-reader-relevant flows across the wallet, custom IdP interaction UI, and Elk-based ActivityPub client.
 - Test encrypted IndexedDB migration, transaction interruption, multi-tab updates and locking, wrong passphrases, tampering, quota failures, and persistence denial.
