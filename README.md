@@ -18,6 +18,7 @@ manual issuance approvals intentionally reset on restart.
 ## Contents
 
 - [Run](#run)
+- [Usable local browser session](#usable-local-browser-session)
 - [Manual verification and wallet](#manual-verification-and-wallet)
 - [Browser approval wallet](#browser-approval-wallet)
 - [GoToSocial configuration](#gotosocial-configuration)
@@ -46,6 +47,206 @@ personas, OIDC records, and the authentication database. In-flight challenges an
 manual approval tokens are deliberately invalidated. Use `npm run demo -- --reset`
 for an explicit destructive reset; it removes `.local/`. Set `GTS_REDIRECT_URI`
 before the first launch to change the registered callback.
+
+## Usable local browser session
+
+This manual recipe keeps GoToSocial, Elk, GChat, and the browser wallet running
+until you stop them. Unlike `npm run test:gotosocial-elk`, it does not run test
+assertions, expire fixture accounts, or shut the stack down automatically. It
+reuses the pinned download/build helpers, but the manual proxy setup below is
+not itself covered by the automated acceptance test. Use it only on your own
+machine with test identities, not as a public deployment.
+
+### 1. Prepare dependencies and local HTTPS
+
+Run all commands from this repository's root. Use Linux x64, Node 24, npm,
+`tar`, OpenSSL, `jq`, Caddy, and `mkcert`. Install Caddy and mkcert using your
+operating system's package manager first. The build needs access to Codeberg,
+GitHub, and the npm registry. The first Elk build can take several minutes.
+
+```sh
+npm ci --ignore-scripts --allow-remote=all --cache .local/npm-cache
+node --import tsx --input-type=module -e 'import { installGoToSocial } from "./integration/gotosocial-release.ts"; await installGoToSocial();'
+node --import tsx --input-type=module -e 'import { prepareElk } from "./integration/elk-release.ts"; await prepareElk();'
+umask 077
+mkdir -p .local/browser-session/storage
+mkcert -install
+mkcert -cert-file .local/browser-session/cert.pem -key-file .local/browser-session/key.pem 127.0.0.1 localhost
+```
+
+`mkcert -install` installs a development CA into your local trust stores and may
+request administrator authorization. Restart your browser afterward. Do not
+share the CA private key or disable TLS verification. Node will be given the CA
+explicitly below. The browser and all services must run on this same machine;
+these loopback addresses do not work from another device or inside containers.
+
+Reserve these ports: 3000/3001 for GChat (or its saved ports), 3002 for the
+wallet, 8080 for GoToSocial, 5314 for Elk, and 8443/8843 for their HTTPS proxies.
+The browser-facing GoToSocial address is `https://127.0.0.1:8443`; Elk is
+`https://127.0.0.1:8843`. Keep these addresses stable after creating accounts.
+
+### 2. Start GChat and the wallet
+
+In terminal 1, start GChat with the HTTPS GoToSocial callback:
+
+```sh
+GTS_REDIRECT_URI=https://127.0.0.1:8443/auth/callback npm run demo
+```
+
+Stop an already-running demo before doing this. The explicit callback updates
+saved configuration on restart without deleting existing keys or personas. Do
+not use `--reset`. Wait for `idp_ready` before continuing.
+
+In terminal 2, start the wallet using the actual saved IdP origin:
+
+```sh
+IDP_ORIGIN="$(jq -r .idpOrigin .local/demo.json)" \
+  WALLET_ORIGIN=http://127.0.0.1:3002 npm run wallet:web
+```
+
+The demo IdP uses that wallet origin by default. Loopback HTTP is a browser
+secure context for this local wallet. Use a current Chromium-based browser with
+Web Crypto Ed25519 support; allow the wallet popup when signing in.
+
+### 3. Configure and start GoToSocial
+
+Generate a private configuration from GChat's saved client secret. This writes
+only the configuration, not the GoToSocial database. Do not print or commit it.
+
+```sh
+node --input-type=module <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+const demo = JSON.parse(readFileSync('.local/demo.json', 'utf8'));
+const config = {
+  host: '127.0.0.1:8443', protocol: 'https',
+  'bind-address': '127.0.0.1', port: 8080,
+  'db-type': 'sqlite', 'db-address': resolve('.local/browser-session/gotosocial.db'),
+  'storage-local-base-path': resolve('.local/browser-session/storage'),
+  'web-template-base-dir': resolve('.local/gotosocial-0.22.3/web/template'),
+  'web-asset-base-dir': resolve('.local/gotosocial-0.22.3/web/assets'),
+  'oidc-enabled': true, 'oidc-idp-name': 'Local personas',
+  'oidc-issuer': demo.idpOrigin, 'oidc-client-id': 'gotosocial',
+  'oidc-client-secret': demo.clientSecret,
+  'oidc-scopes': ['openid', 'email', 'profile'],
+  'oidc-link-existing': false, 'oidc-skip-verification': false,
+  'accounts-registration-open': false,
+  'http-client': { 'allow-ips': ['127.0.0.1/32'] },
+};
+writeFileSync('.local/browser-session/gotosocial.json',
+  JSON.stringify(config, null, 2), { mode: 0o600 });
+NODE
+```
+
+In terminal 3:
+
+```sh
+umask 077
+.local/gotosocial-0.22.3/gotosocial \
+  --config-path .local/browser-session/gotosocial.json server start \
+  >> .local/browser-session/gotosocial.log 2>&1
+```
+
+GoToSocial logs are unchanged and may contain sensitive callback data. Keep this
+log private, do not upload it, and remove it within 24 hours after the session.
+Registration is closed for ordinary signup; the configured OIDC flow provisions
+persona accounts, as in the integration fixture.
+
+### 4. Start Elk and the HTTPS proxies
+
+In terminal 4, launch the built Elk server. The in-memory app registry is the
+same local-only setting used for the pinned build; it is not durable application
+registration storage for a deployment.
+
+```sh
+umask 077
+NODE_EXTRA_CA_CERTS="$(mkcert -CAROOT)/rootCA.pem" \
+  NUXT_STORAGE_DRIVER=memory NUXT_TELEMETRY_DISABLED=1 \
+  HOST=127.0.0.1 PORT=5314 \
+  node .local/elk-0.15.0/.output/server/index.mjs \
+  >> .local/browser-session/elk.log 2>&1
+```
+
+Create `.local/browser-session/Caddyfile` with the following contents. Paths are
+relative to the repository root, so start Caddy from that directory. Access
+logging is intentionally not enabled.
+
+```caddyfile
+{
+    admin off
+    auto_https off
+}
+https://127.0.0.1:8443 {
+    bind 127.0.0.1
+    tls .local/browser-session/cert.pem .local/browser-session/key.pem
+    reverse_proxy 127.0.0.1:8080
+}
+https://127.0.0.1:8843 {
+    bind 127.0.0.1
+    tls .local/browser-session/cert.pem .local/browser-session/key.pem
+    reverse_proxy 127.0.0.1:5314
+}
+```
+
+In terminal 5:
+
+```sh
+caddy run --config .local/browser-session/Caddyfile --adapter caddyfile
+```
+
+Check that `https://127.0.0.1:8443/api/v1/instance` and
+`https://127.0.0.1:8843` open without certificate warnings. Resolve trust errors
+before signing in; do not bypass them. If a port is occupied, stop the conflicting
+service or consistently update the listeners, proxies, and callback. Changing
+GoToSocial's host after creating its database is not a routine port change.
+
+### 5. Issue a persona and sign in
+
+Follow [Manual verification and wallet](#manual-verification-and-wallet) below
+to issue a credential and create `.local/alice.json` with a future expiration.
+Those commands use the running demo's actual origins. Existing valid personas
+can be reused; wallet creation refuses to overwrite existing files.
+
+Create an owned, mode-0600 `.local/passphrase` file in a private editor containing
+a strong passphrase of at least 12 bytes. Do not put the passphrase in shell
+arguments or enable shell tracing. Export Alice's persona and adjacent receipt:
+
+```sh
+npm run wallet -- backup --file .local/alice.json \
+  --output .local/alice-backup.json --passphrase-file .local/passphrase
+```
+
+Use an unused output filename for each backup. Keep the encrypted backup and its
+passphrase safe; the minimal browser wallet has no export or recovery controls.
+
+1. Open **https://127.0.0.1:8843** and choose Elk's sign-in action.
+2. Enter **127.0.0.1:8443** as the server, not the Elk or IdP address.
+3. On GoToSocial, choose **Local personas** if asked for a login method.
+4. On the GChat IdP page, choose **Open wallet**. Create or unlock the browser
+   vault and import `.local/alice-backup.json` using its backup passphrase.
+5. Select Alice's persona, check its expiration, and explicitly approve. Complete
+   GoToSocial's username provisioning and OAuth consent when prompted.
+6. After returning to Elk, open the home timeline and compose a test post. A new
+   local instance has no followed accounts, so an initially empty timeline is normal.
+
+### Stop, restart, and limitations
+
+Stop each foreground service with Ctrl+C. Restart using steps 2 through 4; the
+install/build and certificate setup need not be repeated, and the existing
+GoToSocial configuration can be reused while origins and secrets are unchanged.
+GChat keys, personas, and GoToSocial data remain under `.local/`; the browser
+vault remains in that browser profile. Restarting Elk loses its in-memory app
+registry, so start a new sign-in if a pending login fails. Restarting GChat
+invalidates pending challenges and approvals. Do not delete `.local/`, rerun
+`demo --reset`, or clear browser storage to troubleshoot a login.
+
+All personas still expire within seven days. This recipe does **not** start the
+[expiration worker](docs/expiration-worker.md): after persona expiry, new IdP
+logins fail, but existing GoToSocial/Elk tokens may remain usable. The optional
+worker requires a dedicated operator token and explicit acknowledgment that
+suspension also triggers deletion. This loopback setup is not intended for
+federation or public exposure. Elk's callback can contain an OAuth token; keep
+browser history and local diagnostics private and do not enable proxy access logs.
 
 ## Manual verification and wallet
 
