@@ -65,7 +65,8 @@ export class ExpirationQueue {
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
-  oidcAdapter(model: string, eligible?: (accountId: string) => boolean) {
+  oidcAdapter(model: string, eligible?: (accountId: string) => boolean,
+    consumeError: (message: string) => Error = message => new Error(message)) {
     const db = this.db;
     const expired = '(expiresAt IS NULL OR expiresAt > ?)';
     const read = (where: string, value: string) => {
@@ -92,7 +93,7 @@ export class ExpirationQueue {
       findByUserCode: async (code: string) => read("json_extract(payload, '$.userCode') = ?", code),
       consume: async (id: string) => {
         const result = db.prepare("UPDATE oidc SET payload=json_set(payload, '$.consumed', ?) WHERE model=? AND id=? AND json_extract(payload, '$.consumed') IS NULL AND (expiresAt IS NULL OR expiresAt > ?)").run(Math.floor(Date.now() / 1000), model, id, Date.now());
-        if (result.changes !== 1) throw new Error('OIDC artifact missing, expired, or already consumed');
+        if (result.changes !== 1) throw consumeError('OIDC artifact missing, expired, or already consumed');
       },
       destroy: async (id: string) => { db.prepare('DELETE FROM oidc WHERE model=? AND id=?').run(model, id); },
       revokeByGrantId: async (grantId: string) => { db.prepare("DELETE FROM oidc WHERE model=? AND json_extract(payload, '$.grantId')=?").run(model, grantId); },

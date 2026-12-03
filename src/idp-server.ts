@@ -1,7 +1,7 @@
 import './runtime-logging.ts';
 import { diagnostic } from './diagnostics.ts';
 import express, { type ErrorRequestHandler } from 'express';
-import Provider, { interactionPolicy } from 'oidc-provider';
+import Provider, { errors as oidcErrors, interactionPolicy } from 'oidc-provider';
 import { z } from 'zod';
 import { BbsCrypto } from './crypto.ts';
 import { Personas } from './personas.ts';
@@ -41,7 +41,7 @@ policy.get('login')!.checks.add(new interactionPolicy.Check(
 const provider = new Provider(origin, {
   adapter: (model: string) => expirationQueue.oidcAdapter(model, id => {
     try { eligible(id); return true; } catch { return false; }
-  }),
+  }, detail => new oidcErrors.InvalidGrant(detail)),
   clients: [{ client_id: 'gotosocial', client_secret: clientSecret,
     redirect_uris: [redirect.href], response_types: ['code'], grant_types: ['authorization_code'],
     token_endpoint_auth_method: 'client_secret_basic' }],
